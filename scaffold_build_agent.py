@@ -89,7 +89,14 @@ def process_run(args, key, token, c):
     # Preserve the original artifact as delivered by generation — repair
     # happens on this workdir copy; originals stay in execution_files until
     # the report overwrites them with verified content.
-    evidence = {"dependency_resolution": {}, "validation": {}, "repair": {}}
+    # The original manifest is evidence too: 'did the generator emit a valid
+    # project' is a separate question from 'did repair rescue it'.
+    pubspec_orig = ""
+    psp = os.path.join(workdir, "pubspec.yaml")
+    if os.path.isfile(psp):
+        pubspec_orig = open(psp, encoding="utf-8", errors="replace").read()[:6000]
+    evidence = {"dependency_resolution": {"pubspec_original": pubspec_orig},
+                "validation": {}, "repair": {}}
 
     if framework == "flutter":
         fl = which("flutter")
@@ -114,6 +121,13 @@ def process_run(args, key, token, c):
         if os.path.abspath(r.get("source", "")) != os.path.abspath(workdir):
             print("stale repair report:", r.get("source"), "!=", workdir); sys.exit(1)
         rep_dir = r["workdir"]
+        # Honest final dependency state — the analyzer result can mask it.
+        fpg = subprocess.run(f'"{fl}" pub get', cwd=rep_dir, shell=True,
+                             capture_output=True, text=True, timeout=600,
+                             encoding="utf-8", errors="replace").returncode
+        evidence["dependency_resolution"]["final_pub_get"] = "pass" if fpg == 0 else f"fail rc={fpg}"
+        evidence["dependency_resolution"]["manifest_valid"] = not any(
+            "sanitized" in m for m in r.get("mechanical", []))
         b = r.get("build", {})
         evidence["validation"] = {
             "analyze_errors": r["final_errors"], "analyze_warnings": r["final_warnings"],
