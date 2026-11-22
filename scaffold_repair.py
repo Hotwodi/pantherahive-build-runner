@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""
+Analyzer-feedback repair loop for generated Flutter scaffolds.
+
+  python scaffold_repair.py --dir scaffold_bench/98cfe2fe-... \
+      --model @cf/meta/llama-3.3-70b-instruct-fp8-fast
+
+Loop (bounded):
+  flutter analyze -> errors grouped by file -> repair each file in
+  dependency order (models -> services -> ui -> tests -> main) via a
+  targeted model call -> re-analyze per file; a repair that increases the
+  total error count is reverted. Repeats until 0 errors or budget out.
+
+Safeguards (per design): cascade-aware ordering, dependency-aware prompts
+(sibling digests + keep-API-stable rule), per-file regression revert,
+bounded passes/model calls. Gates on analyzer ERRORS only — warnings are
+reported but never block.
+
+Works on a COPY under scaffold_repair/ so the source artifact is preserved.
+Model calls go through /api/make/model/run (internal accounts may pass
+model + maxTokens). Writes repair_report.json + prints the pass table.
+"""
+
+import argparse, json, os, re, shutil, subprocess, sys, time, urllib.request, urllib.error
+
+BASE = "https://pantherahive.com"
+HERE = os.path.dirname(os.path.abspath(__file__))
+MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+
+
+def req(method, path, body=None, token=None):
+    h = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+    if token: h["Authorization"] = "Bearer " + token
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(
+            BASE + path, method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers=h), timeout=180)
+        return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try: return e.code, json.loads(e.read() or b"{}")
+        except Exception: return e.code, {}
+
+
+def sh(cmd, cwd, timeout=600):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                       timeout=timeout, shell=sys.platform == "win32")
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+def which(x):
+    for p in os.environ.get("PATH", "").split(os.pathsep):
+        for cand in (x + ".bat", x, x + ".cmd"):
+            fp = os.path.join(p, cand)
+            if os.path.isfile(fp):
+                return fp
+    return None
+
+
+DIAG_RE = re.compile(
+    r"^\s*(error|warning|info|lint)\s+-\s+(.*?)\s+-\s+(.+?):(\d+):(\d+)\s+-\s+(\S+)\s*$")
+
+
+def analyze(fl, proj):
+    """Return (errors:[{file,line,code,msg}], warnings:int) via flutter analyze.
+
+    A dependency-resolution failure produces NO diagnostic lines — count it
+    as a pubspec.yaml error so a broken manifest can never read as 'clean'.
+    """
+    rc, out = sh(f'"{fl}" analyze', proj, 600)
+    errs, warns = [], 0
+    for line in out.splitlines():
+        mm = DIAG_RE.match(line)
+        if not mm: continue
+        sev, msg, path, ln, _col, code = mm.groups()
+        p = path.replace("/", os.sep)
+        p = os.path.relpath(p, proj) if os.path.isabs(p) else p
+        if sev == "error":
+            errs.append({"file": p.replace(os.sep, "/"), "line": int(ln),
+                         "code": code, "msg": msg})
+        else:
+            warns += 1
+    if not errs and re.search(r"version solving failed|Failed to update packages|Could not resolve|pubspec\.yaml.*error", out, re.I):
+        tail = " | ".join(l.strip() for l in out.splitlines() if "Because" in l or "doesn't match" in l or "solving failed" in l)
+        errs.append({"file": "pubspec.yaml", "line": 1, "code": "pub_resolution_failed",
+                     "msg": tail[:300] or out.strip()[-300:]})
+    return errs, warns
+
+
+# dependency ordering: callee files repair before their callers
+TIERS = [
+    ("pubspec.yaml", 0),
+    ("models/", 1), ("model/", 1), ("entities/", 1), ("domain/", 1),
+    ("data/", 2), ("repositories/", 2), ("repository/", 2),
+    ("services/", 3), ("service/", 3), ("providers/", 3), ("state/", 3),
+    ("ui/", 4), ("features/", 4), ("screens/", 4), ("widgets/", 4), ("pages/", 4),
+    ("main.dart", 5),
+    ("test/", 6),
+]
+
+def tier(path):
+    p = path.replace("\\", "/")
+    for pref, t in TIERS:
+        if pref in p:
+            return t
+    return 4
+
+
+def extract_types(files):
+    """Dependency graph: {ClassName: {file, ctor_params:[(name,type,named)]}}.
+    Parses generated-code shapes: 'final Type _f;' fields + 'ClassName(this._f,
+    {required this.x, T y})' constructors. Crude regexes are fine here —
+    artifacts are small and model-written."""
+    types = {}
+    for f, c in files.items():
+        if not f.endswith(".dart"): continue
+        # fieldname -> declared type (findall yields (type, name) tuples)
+        fields = {n: t for t, n in re.findall(
+            r"(?:final|late|var|static)?\s*([A-Z]\w*(?:<[^>]*>)?)\??\s+(_?\w+)\s*[=;]", c)}
+        for cm in re.finditer(r"class\s+(\w+)", c):
+            cls = cm.group(1)
+            params = []
+            ct = re.search(re.escape(cls) + r"\s*\(([^)]*)\)", c)
+            if ct:
+                for prm in ct.group(1).split(","):
+                    prm = prm.strip()
+                    if not prm: continue
+                    named = prm.startswith("{") or "required" in prm
+                    prm = prm.strip("{}").replace("required", "").strip().rstrip("?")
+                    mm = re.match(r"(?:this\.(\w+)|([\w<>\?]+)\s+(\w+))", prm)
+                    if not mm: continue
+                    if mm.group(1):
+                        fname = mm.group(1)
+                        params.append((fname.lstrip("_"), fields.get(fname) or fields.get("_" + fname), named))
+                    else:
+                        params.append((mm.group(3), mm.group(2).rstrip("?"), named))
+            types[cls] = {"file": f, "params": [p for p in params if p[1]]}
+    return types
+
+
+def locator_closure(root_types, types):
+    """Transitive ctor deps for root_types → topo-ordered constructible list.
+    Unconstructible params (non-class types, cycles) mark the chain uncovered."""
+    order, seen, uncovered = [], set(), set()
+    def visit(t, stack):
+        if t in seen: return
+        if t in stack or t not in types:
+            uncovered.add(t); return
+        stack.add(t)
+        for _n, pt, _nd in types[t]["params"]:
+            visit(pt, stack)
+        stack.discard(t)
+        if t not in uncovered and all(pt not in uncovered for _n, pt, _nd in types[t]["params"]):
+            seen.add(t); order.append(t)
+        else:
+            uncovered.add(t)
+    for r in root_types:
+        visit(r, set())
+    return order, uncovered
+
+
+def emit_locator(order, types, pkg):
+    """Mechanical composition root — static fields in dependency order."""
+    lines = [f"// Composition root — single owner of the dependency graph.",
+             f"class ServiceLocator {{\n  ServiceLocator._();"]
+    for t in order:
+        nm = t[0].lower() + t[1:]
+        args = ", ".join((f"{n}: {pt[0].lower() + pt[1:]}" if nd else pt[0].lower() + pt[1:])
+                         for n, pt, nd in types[t]["params"])
+        lines.append(f"  static final {t} {nm} = {t}({args});")
+    lines.append("}")
+    imps = sorted({types[t]["file"] for t in order})
+    body = "\n".join(f"import 'package:{pkg}/{re.sub(r'^lib/', '', i)}';" for i in imps) + "\n\n" + "\n".join(lines) + "\n"
+    return body, {t: t[0].lower() + t[1:] for t in order}
+
+
+def digest_file(path, content):
+    """Same compact-signature digest the worker feeds sibling prompts."""
+    keep = []
+    for l in content.splitlines():
+        s = l.strip()
+        if s.startswith(("import ", "from ")) or \
+           re.match(r"^(class|abstract class|enum|mixin|extension|typedef)\s", s) or \
+           (re.match(r"^(static\s+)?(async\s+)?(Future|Stream|void|int|String|bool|double|num|List|Map|Set|[A-Z][\w]*)[\w<>?,\s\*]*\s+\w+\s*\(", s)
+            and not s.startswith("return ")):
+            keep.append(s)
+    return f"{path} — " + " | ".join(keep)[:500]
+
+
+def clean(raw):
+    t = str(raw or "").strip()
+    m = re.match(r"^```[\w+-]*\n([\s\S]*?)\n?```\s*$", t)
+    if m: t = m.group(1)
+    t = re.sub(r"^`{1,4}[\w+-]*[^\S\n]*", "", t)
+    t = re.sub(r"\n?`{3,4}\s*$", "", t)
+    t = re.sub(r"^\s*(part\s+of|library)\s+[^;]+;[ \t]*$", "", t, flags=re.M)
+    return t.strip()
+
+
+def dart_files(proj):
+    out = []
+    for root, _d, fs in os.walk(proj):
+        for f in fs:
+            if f.endswith((".dart", ".yaml")) and "_raw.md" not in f and \
+               not root.startswith(os.path.join(proj, "build")) and \
+               ".dart_tool" not in root and "windows" not in root and \
+               "ephemeral" not in root:
+                out.append(os.path.relpath(os.path.join(root, f), proj).replace(os.sep, "/"))
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dir", required=True, help="extracted scaffold project dir")
+    ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--max-passes", type=int, default=3)
+    ap.add_argument("--max-calls", type=int, default=30, help="total model calls")
+    ap.add_argument("--build", action="store_true", help="attempt flutter build at 0 errors")
+    args = ap.parse_args()
+
+    src = os.path.abspath(args.dir)
+    stamp = time.strftime("%H%M%S")
+    proj = os.path.join(HERE, "scaffold_repair", os.path.basename(src) + "_" + stamp)
+    shutil.copytree(src, proj, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("build", ".dart_tool", "windows", "_raw.md"))
+    print(f"== workdir {proj}", flush=True)
+
+    s, d = req("POST", "/api/auth/login",
+               {"email": os.environ.get("RG_EMAIL", "rgf51795220210@pantherahive.test"),
+                "password": os.environ.get("RG_PASSWORD", "Gate1234!")})
+    token = d.get("token")
+    if not token: print("login failed:", s, d); sys.exit(1)
+
+    fl = which("flutter")
+    if not fl: print("flutter not on PATH"); sys.exit(1)
+
+    try:
+        import yaml
+        pkg = yaml.safe_load(open(os.path.join(proj, "pubspec.yaml"), encoding="utf-8").read()).get("name", "app")
+    except Exception:
+        pkg = "app"
+
+    rep = {"source": src, "workdir": proj, "model": args.model,
+           "passes": [], "model_calls": 0, "reverted": [], "repaired": []}
+    sh(f'"{fl}" pub get', proj, 600)
+    calls = 0
+
+    for p in range(1, args.max_passes + 1):
+        errs, warns = analyze(fl, proj)
+        print(f"== pass {p}: {len(errs)} errors, {warns} warnings", flush=True)
+        rep["passes"].append({"pass": p, "phase": "start", "errors": len(errs), "warnings": warns})
+        if not errs:
+            break
+        by_file = {}
+        for e in errs:
+            by_file.setdefault(e["file"], []).append(e)
+        files = {f: open(os.path.join(proj, f), encoding="utf-8").read()
+                 for f in dart_files(proj) if os.path.isfile(os.path.join(proj, f))}
+
+        # Map errors to OWNING files: a caller's 'undefined X on type T' is
+        # often the callee's job — find the file declaring 'class T' (or X)
+        # and hand it a derived diagnostic so the callee gains the member.
+        # package: URI misses route to pubspec.yaml (declare the dependency).
+        derived = {}
+        decl = {}
+        for f, c in files.items():
+            for mm in re.finditer(r"^(?:abstract\s+)?(?:class|enum|mixin)\s+(\w+)", c, re.M):
+                decl[mm.group(1)] = f
+        for e in errs:
+            m = re.search(r"(?:Undefined (?:class|name|method|getter|setter|function|constructor)|(?:method|getter|setter|function|constructor) '(\w+)' isn't defined for the type) '?(\w+)?", e["msg"])
+            tname = None
+            tm = re.search(r"for the type '(\w+)'", e["msg"])
+            um = re.search(r"Undefined (?:class|name) '(\w+)'", e["msg"])
+            if tm: tname = tm.group(1)
+            elif um: tname = um.group(1)
+            if tname and tname in decl and decl[tname] != e["file"]:
+                sym = (m.group(1) if m and m.group(1) else None) or tname
+                derived.setdefault(decl[tname], []).append(
+                    f"callers require '{sym}' on type '{tname}' (used at {e['file']}:{e['line']}) — add the missing member or compatible API")
+            um2 = re.search(r"'package:(\w+)/", e["msg"])
+            if e["code"] in ("uri_does_not_exist", "uri_doesnt_exist") and um2 and \
+               um2.group(1) not in ("flutter", "flutter_test", pkg):
+                derived.setdefault("pubspec.yaml", []).append(
+                    f"dependency '{um2.group(1)}' is imported but not declared — add it to dependencies with a real pub.dev version")
+        targets = sorted(set(by_file) | set(derived),
+                         key=lambda f: (tier(f), -(len(by_file.get(f, [])) + len(derived.get(f, [])))))
+        missing_pkgs = re.findall(r"dependency '(\w+)'", "\n".join(d for dl in derived.values() for d in dl))
+
+        # Composition root: constructor-arg errors mean callers are asked to
+        # fabricate a dependency graph — trace ctor param types transitively
+        # and synthesize ONE ServiceLocator owning the chain (measured: UI
+        # deadlocks were TaskRepository(StorageService, SyncService) called
+        # with 0 args — unfixable per-file, fixable as architecture).
+        types = extract_types(files)
+        locator_map, locator_path = {}, "lib/services/service_locator.dart"
+        ctor_roots = set()
+        CTOR_CODES = ("not_enough_positional_arguments", "missing_required_argument",
+                      "extra_positional_arguments_could_be_named", "undefined_function")
+        for e in errs:
+            if e["code"] not in CTOR_CODES: continue
+            mm = re.search(r"expected by '(\w+)\.new'|'(\w+)' isn't defined", e["msg"])
+            tname = mm.group(1) or mm.group(2) if mm else None
+            if not tname and e["file"] in files:
+                src = files[e["file"]].splitlines()
+                if e["line"] <= len(src):
+                    cm = re.search(r"\b([A-Z]\w*)\s*\(", src[e["line"] - 1])
+                    tname = cm.group(1) if cm else None
+            if tname and tname in types:
+                ctor_roots.add(tname)
+        # Monotonic coverage: never shrink an existing locator — callers that
+        # already adopted ServiceLocator.x must not lose their provider. Seed
+        # roots from the current locator's 'static final Type name' entries.
+        if locator_path in files:
+            ctor_roots |= set(re.findall(r"static final (\w+) \w+ =", files[locator_path]))
+        if ctor_roots:
+            order, uncovered = locator_closure(ctor_roots, types)
+            if order:
+                body, locator_map = emit_locator(order, types, pkg)
+                prev_loc = files.get(locator_path)
+                os.makedirs(os.path.dirname(os.path.join(proj, locator_path)), exist_ok=True)
+                open(os.path.join(proj, locator_path), "w", encoding="utf-8").write(body)
+                files[locator_path] = body
+                e2, _ = analyze(fl, proj)
+                if len(e2) > len(errs):
+                    if prev_loc is None:
+                        os.remove(os.path.join(proj, locator_path))
+                        files.pop(locator_path, None)
+                    else:
+                        open(os.path.join(proj, locator_path), "w", encoding="utf-8").write(prev_loc)
+                        files[locator_path] = prev_loc
+                    locator_map = {}
+                    rep.setdefault("locator_debug", []).append(body)
+                    print(f"   .. {locator_path}: synthesized but introduced errors ({len(errs)}->{len(e2)}) — reverted", flush=True)
+                else:
+                    rep["repaired"].append(f"{locator_path} (composition root: {', '.join(locator_map.values())})")
+                    print(f"   .. {locator_path}: synthesized ({', '.join(order)}) -> total {len(errs)}->{len(e2)}", flush=True)
+                    errs = e2
+            if uncovered:
+                rep.setdefault("locator_uncovered", []).extend(sorted(uncovered))
+
+        pass_reverted = []
+        for target in targets:
+            if calls >= args.max_calls:
+                print("   !! model-call budget exhausted", flush=True); break
+            # Diagnostics go stale as sibling repairs land — re-filter the
+            # CURRENT error list; a file already fixed by a cascade is skipped.
+            # Derived (callee-side) requirements never go stale on their own.
+            cur = [e for e in errs if e["file"] == target]
+            dlist = derived.get(target, [])
+            if not cur and not dlist:
+                print(f"   .. {target}: already clean via cascade — skipped", flush=True)
+                continue
+            diags = "\n".join(f"  line {e['line']}: {e['msg']} [{e['code']}]" for e in cur)
+            if dlist:
+                diags += "\n" + "\n".join("  REQUIRED BY CALLERS: " + d for d in dlist)
+
+            # Mechanical fixes first: deterministic transforms beat burning
+            # model calls. (a) undeclared deps -> `flutter pub add` resolves a
+            # REAL published version (the model hallucinated ^3.7.0 for
+            # pull_to_refresh, latest is 2.x — verified live). (b) a stray
+            # 'const' on a non-const ctor — remove it at the diagnostic line.
+            mech_fixed = False
+            const_errs = [e for e in cur if e["code"] == "const_with_non_const"]
+            if const_errs and os.path.isfile(os.path.join(proj, target)):
+                lines = files.get(target, "").splitlines(keepends=True)
+                hit = False
+                orig = "".join(lines)
+                for e in const_errs:
+                    i = e["line"] - 1
+                    if 0 <= i < len(lines) and "const " in lines[i]:
+                        lines[i] = re.sub(r"\bconst\s+(?=[A-Z]\w*\s*\()", "", lines[i], count=1)
+                        hit = True
+                if hit:
+                    newc = "".join(lines)
+                    open(os.path.join(proj, target), "w", encoding="utf-8").write(newc)
+                    files[target] = newc
+                    e2, _ = analyze(fl, proj)
+                    if len(e2) < len(errs):
+                        rep["repaired"].append(target + " (const-strip)")
+                        print(f"   .. {target}: const-strip -> total {len(errs)}->{len(e2)}", flush=True)
+                        errs = e2; mech_fixed = True
+                        rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+                    else:
+                        open(os.path.join(proj, target), "w", encoding="utf-8").write(orig)
+                        files[target] = orig
+            if mech_fixed:
+                continue
+            if target == "pubspec.yaml" and missing_pkgs:
+                rc, o = sh(f'"{fl}" pub add ' + " ".join(missing_pkgs), proj, 600)
+                e2, _ = analyze(fl, proj)
+                if rc == 0 and len(e2) < len(errs):
+                    rep["repaired"].append("pubspec.yaml (pub add " + " ".join(missing_pkgs) + ")")
+                    print(f"   .. pubspec.yaml: pub add {' '.join(missing_pkgs)} -> total {len(errs)}->{len(e2)}", flush=True)
+                    errs = e2
+                    rep["passes"].append({"pass": p, "file": "pubspec.yaml", "errors_after": len(errs)})
+                    continue
+                print(f"   .. pubspec.yaml: pub add failed ({o.strip().splitlines()[-1] if o.strip() else rc}) — falling back to model", flush=True)
+            content = files.get(target, "")
+            digests = "\n".join(digest_file(f, c) for f, c in files.items() if f != target)[:2400]
+            rules = ("Output ONLY the complete corrected file content — no preamble, no fences, no commentary. "
+                     "Keep this file's public API stable: do NOT rename or remove classes, methods or fields other files may call — "
+                     "fix call sites, add missing imports or parameters instead. "
+                     "You MAY add new members (methods, fields, constructor parameters) that callers require. ")
+            if target.endswith(".dart"):
+                rules += (f"Null-safe Dart 3. Package imports: 'package:{pkg}/<path relative to lib/>' — never 'lib/' inside a package URI. "
+                          "No 'part of'/'library' directives. dart:io for File/Directory, dart:typed_data for Uint8List/ByteData, "
+                          "package:flutter_test for tests. ")
+            if target.endswith((".yaml", ".yml")):
+                rules += ("Valid YAML only — real pubspec top-level keys (name, description, version, environment, "
+                          "dependencies, dev_dependencies, flutter); declare every package: import the project uses. ")
+            loc_used = {t: n for t, n in locator_map.items()
+                        if any(t in e["msg"] for e in cur) or re.search(r"\b" + re.escape(t) + r"\s*\(", files.get(target, ""))}
+            if loc_used:
+                rules += (f"COMPOSITION ROOT — do NOT construct these types directly; use the shared instances from "
+                          f"'package:{pkg}/services/service_locator.dart': " +
+                          ", ".join(f"ServiceLocator.{n} (type {t})" for t, n in loc_used.items()) +
+                          ". Add the import if missing. ")
+            if any(e["code"] in ("invalid_assignment", "argument_type_not_assignable") for e in cur):
+                rules += ("For type-mismatch errors, the RECEIVING declared type is authoritative — convert the "
+                          "assigned/passed VALUE to match it (e.g. assign a path string, .toString(), a conversion); "
+                          "do NOT change the declared field or parameter type to match the value. ")
+            prompt = (f"You are repairing one file in a Flutter project that fails `flutter analyze`.\n\n"
+                      f"FILE: {target}\n"
+                      f"DIAGNOSTICS IN THIS FILE:\n{diags}\n\n"
+                      f"CURRENT CONTENT:\n{content}\n\n"
+                      f"SIBLING DECLARATIONS (match these signatures; import rather than re-declare):\n{digests}\n\n"
+                      f"RULES: {rules}")
+            s, r = req("POST", "/api/make/model/run",
+                       {"prompt": prompt, "model": args.model, "maxTokens": 4096}, token=token)
+            calls += 1
+            newc = clean(r.get("text", "") if s == 200 else "")
+            if len(newc) < max(40, len(content) // 4):
+                print(f"   .. {target}: empty/short response — skipped", flush=True)
+                rep.setdefault("skipped", []).append(target)
+                continue
+            bak = content
+            open(os.path.join(proj, target), "w", encoding="utf-8").write(newc)
+            files[target] = newc
+            e2, _ = analyze(fl, proj)
+            if len(e2) >= len(errs):
+                # strict improvement required — a no-op or regression reverts
+                open(os.path.join(proj, target), "w", encoding="utf-8").write(bak)
+                files[target] = bak
+                rep["reverted"].append(target)
+                pass_reverted.append(target)
+                print(f"   .. {target}: {len(cur)}+{len(dlist)} diags -> REVERTED (total {len(errs)}->{len(e2)})", flush=True)
+            else:
+                rep["repaired"].append(target)
+                print(f"   .. {target}: {len(cur)}+{len(dlist)} diags -> total {len(errs)}->{len(e2)}", flush=True)
+                errs = e2
+            rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+
+        # Paired repair: a caller whose single-file fix reverted gets repaired
+        # TOGETHER with the callee its diagnostics reference — the model may
+        # change both sides of the contract in one shot (measured: 4 UI files
+        # deadlocked this way — constructor arg mismatches on both sides).
+        for target in pass_reverted:
+            if calls >= args.max_calls or target.endswith((".yaml", ".yml")):
+                continue
+            cur = [e for e in errs if e["file"] == target]
+            if not cur:
+                continue
+            # Candidate callees: sibling files the caller imports. Score each
+            # by declared type names appearing in the caller's diagnostics;
+            # missing-required-arg msgs name params, not classes, so fall back
+            # to all imported siblings when nothing scores.
+            imported = re.findall(r"import\s+'(?:package:" + re.escape(pkg) + r"/|\./|/)?([^']+\.dart)'",
+                                  files.get(target, ""))
+            cand = [f for f in files
+                    if f != target and (f in imported or f.endswith("/" + (imported or ["~"])[-1]) or
+                                        any(f.endswith("/" + i) or f == i for i in imported))]
+            by_f = {}
+            for tname, f in decl.items():
+                by_f.setdefault(f, []).append(tname)
+            scored = sorted(((sum(1 for e in cur for t in by_f.get(f, []) if t in e["msg"]), f)
+                             for f in cand), reverse=True)
+            mates = [f for sc, f in scored if sc > 0][:2] or cand[:2]
+            mates = [f for f in mates if f in files][:2]
+            if not mates:
+                continue
+            pair = [target] + mates
+            pdiags = "\n".join(f"  {e['file']}:{e['line']}: {e['msg']} [{e['code']}]"
+                               for e in errs if e["file"] in pair)
+            digests = "\n".join(digest_file(f, c) for f, c in files.items() if f not in pair)[:1600]
+            prompt = (f"You are repairing {len(pair)} files in a Flutter project that fail `flutter analyze` TOGETHER — "
+                      f"their errors are cross-file contract mismatches (callers and callees disagree on signatures).\n\n"
+                      f"DIAGNOSTICS ACROSS THESE FILES:\n{pdiags}\n\n" +
+                      "\n\n".join(f"FILE: {f}\n{files.get(f,'')}" for f in pair) +
+                      f"\n\nOTHER SIBLING DECLARATIONS (unchangeable):\n{digests}\n\n"
+                      f"RULES: Pick ONE consistent API and make every file match it — you may change call sites AND signatures "
+                      f"inside this set, but keep the public API used by OTHER files stable. Output each file as '### <path>' "
+                      f"then the complete corrected content in a fenced block. No preamble. Null-safe Dart 3; imports "
+                      f"'package:{pkg}/<path relative to lib/>' (never 'lib/' inside); no 'part of'/'library' directives.")
+            s, r = req("POST", "/api/make/model/run",
+                       {"prompt": prompt, "model": args.model, "maxTokens": 8192}, token=token)
+            calls += 1
+            text = r.get("text", "") if s == 200 else ""
+            baks = {f: files.get(f, "") for f in pair}
+            changed = 0
+            for f in pair:
+                mm = re.search(re.escape("### " + f) + r"\n```[\w+-]*\n([\s\S]*?)\n?```", text)
+                if mm:
+                    nc = clean(mm.group(1))
+                    if len(nc) >= 40:
+                        open(os.path.join(proj, f), "w", encoding="utf-8").write(nc)
+                        files[f] = nc
+                        changed += 1
+            if not changed:
+                print(f"   .. pair {'+'.join(pair)}: unparseable response — skipped", flush=True)
+                continue
+            e2, _ = analyze(fl, proj)
+            if len(e2) >= len(errs):
+                for f, b in baks.items():
+                    open(os.path.join(proj, f), "w", encoding="utf-8").write(b)
+                    files[f] = b
+                rep["reverted"].append("+".join(pair))
+                print(f"   .. pair {'+'.join(pair)}: REVERTED (total {len(errs)}->{len(e2)})", flush=True)
+            else:
+                rep["repaired"].append("+".join(pair))
+                print(f"   .. pair {'+'.join(pair)}: total {len(errs)}->{len(e2)}", flush=True)
+                errs = e2
+            rep["passes"].append({"pass": p, "file": "+".join(pair), "errors_after": len(errs)})
+
+    e_final, w_final = analyze(fl, proj)
+    rep["final_errors"] = e_final and len(e_final) or 0
+    rep["final_warnings"] = w_final
+    rep["model_calls"] = calls
+    rep["final_error_list"] = e_final
+    print(f"== FINAL: {rep['final_errors']} errors, {w_final} warnings, {calls} model calls", flush=True)
+
+    if rep["final_errors"] == 0 and args.build:
+        try:
+            import yaml as _y
+            pkg2 = _y.safe_load(open(os.path.join(proj, "pubspec.yaml"), encoding="utf-8").read()).get("name", "app")
+        except Exception:
+            pkg2 = "app"
+        sh(f'"{fl}" create --project-name {pkg2} --platforms=windows,web .', proj, 300)
+        # web is the toolchain-independent compile gate (Dart kernel + bundle);
+        # windows additionally exercises plugin C++ builds — measured:
+        # connectivity_plus's Windows plugin fails on its own headers with
+        # VS2026 regardless of app code quality.
+        rep["build"] = {}
+        for plat in ("web", "windows"):
+            rc, o = sh(f'"{fl}" build {plat} --release', proj, 1200)
+            rep["build"][plat] = "pass" if rc == 0 else f"fail rc={rc}"
+            rep[f"build_tail_{plat}"] = o[-300:]
+            print(f"== build {plat}: {rep['build'][plat]}", flush=True)
+
+    open(os.path.join(HERE, "scaffold_repair", f"repair_report_{stamp}.json"), "w")\
+        .write(json.dumps(rep, indent=2))
+    print(json.dumps({k: rep[k] for k in ["final_errors", "final_warnings", "model_calls",
+                                          "repaired", "reverted"]}, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()
