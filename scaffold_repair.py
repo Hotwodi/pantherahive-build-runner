@@ -89,7 +89,67 @@ def analyze(fl, proj):
         tail = " | ".join(l.strip() for l in out.splitlines() if "Because" in l or "doesn't match" in l or "solving failed" in l)
         errs.append({"file": "pubspec.yaml", "line": 1, "code": "pub_resolution_failed",
                      "msg": tail[:300] or out.strip()[-300:]})
+    if not errs and rc != 0:
+        # Tool CRASH produced no parseable diagnostics (e.g. malformed pubspec
+        # kills FlutterManifest.createFromString) — silence must never read as
+        # 'clean': a nonzero exit with zero diagnostics is an error, always.
+        head = " | ".join(l.strip() for l in out.splitlines() if l.strip())[:280]
+        errs.append({"file": "pubspec.yaml", "line": 1, "code": "tool_crashed",
+                     "msg": head or f"flutter analyze exited rc={rc}"})
     return errs, warns
+
+
+PUBSPEC_OK_KEYS = {"name", "description", "version", "environment", "dependencies",
+                   "dev_dependencies", "dependency_overrides", "flutter", "flutter_lints",
+                   "publish_to", "homepage", "repository", "issue_tracker", "documentation",
+                   "platforms", "screenshots", "funding", "topics", "false_secrets",
+                   "advisories", "resolution", "workspace", "executables", "msix_config"}
+
+
+def sanitize_pubspec(proj):
+    """Rewrite a malformed pubspec.yaml into canonical minimal form.
+
+    Generated manifests emit nested/duplicate sections, package-URI dep keys
+    ('package:path/path.dart'), and bogus top-level keys (files:/test:/
+    analyzes:) that CRASH FlutterManifest.createFromString — the tool dies
+    rc=255 before analyze/pub/build can read the project. Rebuild from the
+    recoverable parts (name, env sdk constraint); real deps get re-declared
+    mechanically by the pub-add repair path. Returns True when rewritten."""
+    psp = os.path.join(proj, "pubspec.yaml")
+    if not os.path.isfile(psp):
+        return False
+    txt = open(psp, encoding="utf-8").read()
+    try:
+        import yaml
+        d = yaml.safe_load(txt)
+        tops = re.findall(r"^(\w[\w_]*):", txt, re.M)
+        if isinstance(d, dict) and set(d) <= PUBSPEC_OK_KEYS \
+           and len(tops) == len(set(tops)):
+            return False  # already clean — never rewrite a valid pubspec
+    except Exception:
+        pass
+    name_m = re.search(r"^name:\s*([A-Za-z_][\w]*)\s*$", txt, re.M)
+    name = name_m.group(1) if name_m else "generated_app"
+    env_m = re.search(r"^environment:\s*\n\s*sdk:\s*['\"]?([^'\"\n]+)", txt, re.M)
+    envc = env_m.group(1).strip() if env_m else "^3.9.0"
+    if not re.match(r"^[><=^~\d.!\s]+$", envc):
+        envc = "^3.9.0"
+    body = (f"name: {name}\n"
+            "description: Generated application scaffold.\n"
+            "publish_to: 'none'\n"
+            "version: 1.0.0+1\n\n"
+            "environment:\n"
+            f"  sdk: '{envc}'\n\n"
+            "dependencies:\n"
+            "  flutter:\n"
+            "    sdk: flutter\n\n"
+            "dev_dependencies:\n"
+            "  flutter_test:\n"
+            "    sdk: flutter\n\n"
+            "flutter:\n"
+            "  uses-material-design: true\n")
+    open(psp, "w", encoding="utf-8").write(body)
+    return True
 
 
 # dependency ordering: callee files repair before their callers
@@ -247,6 +307,14 @@ def main():
 
     rep = {"source": src, "workdir": proj, "model": args.model,
            "passes": [], "model_calls": 0, "reverted": [], "repaired": []}
+    if sanitize_pubspec(proj):
+        rep.setdefault("mechanical", []).append("pubspec.yaml sanitized (malformed manifest -> canonical minimal)")
+        print("   .. pubspec.yaml: malformed manifest sanitized to canonical form", flush=True)
+        try:
+            import yaml as _y2
+            pkg = _y2.safe_load(open(os.path.join(proj, "pubspec.yaml"), encoding="utf-8").read()).get("name", "app")
+        except Exception:
+            pass
     sh(f'"{fl}" pub get', proj, 600)
     calls = 0
     solo_fails = {}   # per-file reverted solo repairs — cap stops re-burning
@@ -323,7 +391,7 @@ def main():
                         f"dependency '{pkn}' is imported but not declared — add it to dependencies with a real pub.dev version")
         targets = sorted(set(by_file) | set(derived),
                          key=lambda f: (tier(f), -(len(by_file.get(f, [])) + len(derived.get(f, [])))))
-        missing_pkgs = re.findall(r"dependency '(\w+)'", "\n".join(d for dl in derived.values() for d in dl))
+        missing_pkgs = sorted(set(re.findall(r"dependency '(\w+)'", "\n".join(d for dl in derived.values() for d in dl))))
         sdk_dev = [pk for pk in SDK_DEV_DEPS
                    if any(f"'{pk}'" in d for dl in derived.values() for d in dl)]
         pub_dev = [pk for pk in PUB_DEV_DEPS
