@@ -711,6 +711,28 @@ def main():
                             continue
                         open(os.path.join(proj, target), "w", encoding="utf-8").write(orig2)
                         files[target] = orig2
+            # pub_resolution_failed with a named culprit: a declared constraint
+            # names a version that doesn't exist (measured: mockito ^6.0.0 when
+            # latest is 5.x). `pub add <pkg>` rewrites the entry to a REAL
+            # resolvable version — deterministic, no model call.
+            if target == "pubspec.yaml" and any(e["code"] == "pub_resolution_failed" for e in cur):
+                culprits = []
+                for e in cur:
+                    if e["code"] != "pub_resolution_failed": continue
+                    for cm5 in re.finditer(r"depends on (\w+)|(\w+) \^[\d.]+ (?:which|doesn)", e["msg"]):
+                        cn = cm5.group(1) or cm5.group(2)
+                        if cn and cn not in ("flutter", pkg, "any", "the"):
+                            culprits.append(cn)
+                if culprits:
+                    rc, _o = sh(f'"{fl}" pub add ' + " ".join(sorted(set(culprits))), proj, 600)
+                    e2, _ = analyze(fl, proj)
+                    if len(e2) < len(errs):
+                        rep["repaired"].append("pubspec.yaml (resolution: " + ", ".join(sorted(set(culprits))) + ")")
+                        print(f"   .. pubspec.yaml: resolution fix {sorted(set(culprits))} -> total {len(errs)}->{len(e2)}", flush=True)
+                        errs = e2
+                        rep["passes"].append({"pass": p, "file": "pubspec.yaml", "errors_after": len(errs)})
+                        continue
+                    print(f"   .. pubspec.yaml: resolution fix did not improve — falling back", flush=True)
             if target == "pubspec.yaml" and (missing_pkgs or sdk_dev or pub_dev):
                 # sdk: dev deps (flutter_test) can't be pub-added — inject the
                 # YAML block; pub.dev dev deps (test) resolve via pub add --dev.
