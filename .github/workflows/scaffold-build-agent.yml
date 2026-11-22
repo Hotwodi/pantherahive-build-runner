@@ -34,6 +34,10 @@ on:
         description: "workflow_executions.id to validate (empty = claim oldest pending)"
         required: false
         default: ""
+      diagnose:
+        description: "set to 'yes' to run the toolchain diagnostic instead of claiming"
+        required: false
+        default: ""
 
 concurrency:
   group: scaffold-build-agent
@@ -58,7 +62,25 @@ jobs:
       - name: Python deps (scaffold_repair uses PyYAML for pubspec parsing)
         run: pip install pyyaml
 
+      # Isolates env-vs-artifact: a stock `flutter create` sample building or
+      # not answers whether rc=255 tool crashes are runner-level.
+      - name: Toolchain diagnostic (flutter build on a stock sample)
+        if: inputs.diagnose == 'yes'
+        run: |
+          flutter --version
+          flutter config --list 2>&1 | Select-Object -First 20
+          New-Item -ItemType Directory -Force D:\a\diag | Out-Null
+          Set-Location D:\a\diag
+          flutter create --project-name diag_app --platforms=web,windows sample 2>&1 | Select-Object -Last 15
+          Set-Location sample
+          Write-Output "===== BUILD WEB ====="
+          flutter build web --release 2>&1 | Select-Object -First 40
+          Write-Output "===== BUILD WINDOWS ====="
+          flutter build windows --release 2>&1 | Select-Object -First 40
+          flutter doctor -v 2>&1 | Select-Object -First 30
+
       - name: Claim, validate, repair, build, report
+        if: inputs.diagnose != 'yes'
         env:
           PANTHERAHIVE_INTERNAL_KEY: ${{ secrets.PANTHERAHIVE_INTERNAL_KEY }}
           RG_MODEL: ""
