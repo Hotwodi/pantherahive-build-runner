@@ -30,6 +30,34 @@ def req2(m, p, b=None, key=None, token=None):
         try: return e.code, json.loads(e.read() or b"{}")
         except Exception: return e.code, {}
 
+def classify_residual(errs):
+    """Bucket residual analyzer errors by root cause — separates 'dependency/
+    config miss' from 'cross-file contract drift' from 'missing functionality'
+    so repair-quality measurement isn't a bare count."""
+    dep = contract = trivial = missing = 0
+    CONTRACT = ("missing_required_argument", "undefined_named_parameter",
+                "argument_type_not_assignable", "invalid_assignment",
+                "undefined_method", "undefined_getter", "undefined_setter",
+                "undefined_function", "undefined_class", "undefined_constructor",
+                "not_enough_positional_arguments", "extra_positional_arguments",
+                "undefined_identifier", "undefined_super_member", "wrong_number_of_type_arguments")
+    for e in errs or []:
+        c = e.get("code", "")
+        if c in ("uri_does_not_exist", "uri_doesnt_exist", "pub_resolution_failed",
+                 "depend_on_referenced_packages", "non_existent_file"):
+            dep += 1
+        elif c in CONTRACT:
+            contract += 1
+        elif c.startswith("const") or c in ("expected_token", "missing_identifier",
+                                           "unterminated_string", "illegal_assignment_to_non_assignable"):
+            trivial += 1
+        elif c in ("undefined_widget", "missing_implementation", "concrete_class_with_abstract_member"):
+            missing += 1
+        else:
+            contract += 1
+    return {"dependency": dep, "contract_drift": contract, "trivial_syntax": trivial,
+            "missing_functionality": missing}
+
 def process_run(args, key, token, c):
     """Validate+repair one claimed run and report verified content."""
     run_id = c["runId"]
@@ -85,13 +113,18 @@ def process_run(args, key, token, c):
         if os.path.abspath(r.get("source", "")) != os.path.abspath(workdir):
             print("stale repair report:", r.get("source"), "!=", workdir); sys.exit(1)
         rep_dir = r["workdir"]
+        b = r.get("build", {})
         evidence["validation"] = {
             "analyze_errors": r["final_errors"], "analyze_warnings": r["final_warnings"],
-            "build": r.get("build", {}),
+            "build": b,
+            "validation_passed": r["final_errors"] == 0,
+            "build_passed": bool(b) and all(b.get(k) == "pass" for k in ("web", "windows")),
+            "residual_error_classes": classify_residual(r.get("final_error_list")),
         }
         evidence["repair"] = {
             "model_calls": r["model_calls"], "passes": r["passes"],
             "repaired": r["repaired"], "reverted": r["reverted"],
+            "repair_completed": True,
         }
         files = {}
         for root, _, fns in os.walk(rep_dir):
