@@ -299,6 +299,7 @@ def main():
     ap.add_argument("--max-passes", type=int, default=3)
     ap.add_argument("--max-calls", type=int, default=30, help="total model calls")
     ap.add_argument("--build", action="store_true", help="attempt flutter build at 0 errors")
+    ap.add_argument("--contracts", default="", help="JSON {path: provides} contract registry from generation")
     args = ap.parse_args()
 
     src = os.path.abspath(args.dir)
@@ -325,6 +326,27 @@ def main():
 
     rep = {"source": src, "workdir": proj, "model": args.model,
            "passes": [], "model_calls": 0, "reverted": [], "repaired": []}
+    # Contract registry — generation's authoritative cross-file API surface.
+    # Arbitrates caller-vs-callee disputes: a param the contract never
+    # declared is a CALLER violation (strip it), one it did declare is a
+    # CALLEE gap (grow the member). Absent registry → old heuristic path.
+    cparams = {}
+    if args.contracts:
+        try:
+            cj = json.load(open(args.contracts, encoding="utf-8"))
+            for _cp, spec in cj.items():
+                for ctor in re.finditer(r"\b([A-Za-z_]\w*)\s*\(([^()]*)\)", str(spec)):
+                    tname, plist = ctor.group(1), ctor.group(2)
+                    names = set(re.findall(r"this\.(\w+)", plist))
+                    for part in plist.split(","):
+                        part = part.strip().rstrip("}])")
+                        mm = re.search(r"(\w+)\s*$", part)
+                        if mm and mm.group(1) not in ("required", "final", "late", "const", "void", "this", tname):
+                            names.add(mm.group(1))
+                    cparams.setdefault(tname, set()).update(names)
+            rep["contracts_loaded"] = len(cj)
+        except Exception as _ce:
+            rep["contracts_error"] = str(_ce)
     if sanitize_pubspec(proj):
         rep.setdefault("mechanical", []).append("pubspec.yaml sanitized (malformed manifest -> canonical minimal)")
         print("   .. pubspec.yaml: malformed manifest sanitized to canonical form", flush=True)
@@ -355,6 +377,7 @@ def main():
         # package: URI misses route to pubspec.yaml (declare the dependency).
         derived = {}
         synth_targets = []
+        caller_strips = {}  # contract-forbidden args to strip from callers
         decl = {}
         for f, c in files.items():
             for mm in re.finditer(r"^(?:abstract\s+)?(?:class|enum|mixin)\s+(\w+)", c, re.M):
@@ -393,11 +416,41 @@ def main():
                                 if cm3.group(1) in decl:
                                     callee2 = cm3.group(1)
                             if callee2: break
-                    if callee2 and decl[callee2] != e["file"]:
+                    # Contract arbitration: the registry declares the callee's
+                    # parameters. An undeclared param is a CALLER violation —
+                    # strip it deterministically below instead of growing the
+                    # callee to bless contract drift.
+                    if callee2 and callee2 in cparams and pm2.group(1) not in cparams[callee2]:
+                        caller_strips.setdefault(e["file"], []).append((i2, pm2.group(1), callee2))
+                    elif callee2 and decl[callee2] != e["file"]:
                         derived.setdefault(decl[callee2], []).append(
                             f"callers pass named parameter '{pm2.group(1)}' to '{callee2}()' "
                             f"(at {e['file']}:{e['line']}) — add a matching named constructor "
                             f"parameter (e.g. 'this.{pm2.group(1)}' with a suitable type/optional)")
+            # missing_required_argument arbitration: the caller omitted a
+            # param. If the registry never declared it on the callee, the
+            # CALLEE drifted (added an undeclared requirement) — route the
+            # fix to the callee to relax it. Declared params stay caller-side
+            # (locator-arg injection / model repair handles supply).
+            if e["code"] == "missing_required_argument" and cparams:
+                pm3 = re.search(r"parameter '(\w+)'", e["msg"])
+                sl3 = files.get(e["file"], "").splitlines()
+                i3 = e["line"] - 1
+                if pm3 and 0 <= i3 < len(sl3):
+                    depth3, callee3 = 0, None
+                    for j in range(i3, max(-1, i3 - 8), -1):
+                        depth3 += sl3[j].count(")") - sl3[j].count("(")
+                        if depth3 < 0:
+                            for cm4 in re.finditer(r"\b([A-Z]\w*)\s*\(", sl3[j]):
+                                if cm4.group(1) in decl:
+                                    callee3 = cm4.group(1)
+                            if callee3: break
+                    if (callee3 and callee3 in cparams and pm3.group(1) not in cparams[callee3]
+                            and decl[callee3] != e["file"]):
+                        derived.setdefault(decl[callee3], []).append(
+                            f"parameter '{pm3.group(1)}' of '{callee3}()' is required at callers but NOT in your "
+                            f"declared contract — make it optional or give it a default so the signature "
+                            f"matches the registry (callers will not supply it)")
             # Type referenced but declared NOWHERE — genuinely missing
             # functionality, not drift. In a model file the fix is to declare
             # the class where it's used (TripItem case); elsewhere it stays a
@@ -582,6 +635,37 @@ def main():
                     else:
                         open(os.path.join(proj, target), "w", encoding="utf-8").write(orig)
                         files[target] = orig
+            # Contract-arbitrated caller repair: the registry never declared
+            # this param on the callee → the CALLER violated the contract.
+            # Strip the offending named argument — deterministic, no model
+            # call, and kept only if the analyzer confirms improvement.
+            strips = caller_strips.get(target)
+            if strips and not mech_fixed and target.endswith(".dart"):
+                lines = files.get(target, "").splitlines(keepends=True)
+                orig3 = "".join(lines); hit = False
+                for i2, pname, _cn in strips:
+                    if not (0 <= i2 < len(lines)): continue
+                    l = lines[i2]
+                    if re.search(r"^\s*" + re.escape(pname) + r"\s*:[^,]*,\s*$", l):
+                        lines[i2] = ""; hit = True
+                    else:
+                        nl = re.sub(r"\b" + re.escape(pname) + r"\s*:\s*[^,)]+,\s*", "", l, count=1)
+                        if nl == l:
+                            nl = re.sub(r",\s*" + re.escape(pname) + r"\s*:\s*[^,)]+", "", l, count=1)
+                        if nl != l: lines[i2] = nl; hit = True
+                if hit:
+                    newc = "".join(lines)
+                    open(os.path.join(proj, target), "w", encoding="utf-8").write(newc)
+                    files[target] = newc
+                    e2, _ = analyze(fl, proj)
+                    if len(e2) < len(errs):
+                        rep["repaired"].append(target + " (contract-arg-strip)")
+                        print(f"   .. {target}: contract-arg-strip -> total {len(errs)}->{len(e2)}", flush=True)
+                        errs = e2; mech_fixed = True
+                        rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+                    else:
+                        open(os.path.join(proj, target), "w", encoding="utf-8").write(orig3)
+                        files[target] = orig3
             if mech_fixed:
                 continue
             # missing_required_argument: when the required param's TYPE is
