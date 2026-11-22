@@ -1,0 +1,72 @@
+# Build-verified scaffold agent — external validation/repair runner for
+# PantheraHive's stage machine (generation → validation_pending → agent →
+# validated → verified delivery).
+#
+# Self-serve mode: on schedule it claims the OLDEST run parked at
+# stage='validation_pending' via /api/internal/scaffold-claim (no runId).
+# Manual mode: workflow_dispatch with a specific runId jumps the queue.
+#
+# Contract: claim → flutter pub get → bounded repair loop → dual-target
+# build → digest → /api/internal/scaffold-report. The Worker verifies the
+# digest and finalizes through the normal single-claim path — no credit
+# movement happens on the agent endpoints.
+#
+# Auth: x-internal-key service credential (secret PANTHERAHIVE_INTERNAL_KEY =
+# the worker's INTERNAL_RUN_KEY). No user passwords in CI.
+#
+# Runner: windows-latest — flutter build web AND windows both work on one
+# job, preserving the dual-target validation gate.
+#
+# This repo must contain scaffold_build_agent.py + scaffold_repair.py.
+
+name: scaffold-build-agent
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # poll the validation queue (GHA may delay — claims are atomic, delays are safe)
+  workflow_dispatch:
+    inputs:
+      runId:
+        description: "workflow_executions.id to validate (empty = claim oldest pending)"
+        required: false
+        default: ""
+
+concurrency:
+  group: scaffold-build-agent
+  cancel-in-progress: false   # never kill mid-repair; stale claims auto-release in 10min
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Python deps (scaffold_repair uses PyYAML for pubspec parsing)
+        run: pip install pyyaml
+
+      - name: Claim, validate, repair, build, report
+        env:
+          PANTHERAHIVE_INTERNAL_KEY: ${{ secrets.PANTHERAHIVE_INTERNAL_KEY }}
+          RG_MODEL: ""
+        run: |
+          python scaffold_build_agent.py --key "$PANTHERAHIVE_INTERNAL_KEY" --run "${{ inputs.runId }}"
+
+      - name: Upload repair evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: repair-report-${{ github.run_id }}
+          path: |
+            scaffold_repair/repair_report_*.json
+          if-no-files-found: ignore
+          retention-days: 14
