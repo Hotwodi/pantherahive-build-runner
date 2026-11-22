@@ -21,9 +21,13 @@
 
 name: scaffold-build-agent
 
+# Event-driven primary path: the Worker POSTs a workflow_dispatch when a run
+# parks at validation_pending (GITHUB_DISPATCH_TOKEN secret on the Worker).
+# This schedule is only the missed-dispatch safety net — once daily, not
+# a poll. Idle polling at */15 measured ~3 billed min/run ≈ $45-90/mo.
 on:
   schedule:
-    - cron: "*/15 * * * *"   # poll the validation queue (GHA may delay — claims are atomic, delays are safe)
+    - cron: "17 6 * * *"   # daily backup sweep for any claim the dispatch missed
   workflow_dispatch:
     inputs:
       runId:
