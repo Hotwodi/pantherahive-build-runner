@@ -99,7 +99,8 @@ def process_run(args, key, token, c):
                             encoding="utf-8", errors="replace").returncode
         evidence["dependency_resolution"]["initial_pub_get"] = "pass" if rc == 0 else f"fail rc={rc}"
         rep = subprocess.run([sys.executable, os.path.join(HERE, "scaffold_repair.py"),
-                              "--dir", workdir, "--model", args.model, "--build"],
+                              "--dir", workdir, "--model", args.model, "--build",
+                              "--max-calls", "45", "--max-passes", "5"],
                              capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=7200)
         print(rep.stdout[-4000:], flush=True)
