@@ -648,7 +648,8 @@ def main():
             pkg2 = _y.safe_load(open(os.path.join(proj, "pubspec.yaml"), encoding="utf-8").read()).get("name", "app")
         except Exception:
             pkg2 = "app"
-        sh(f'"{fl}" create --project-name {pkg2} --platforms=windows,web .', proj, 300)
+        crc, co = sh(f'"{fl}" create --project-name {pkg2} --platforms=windows,web .', proj, 300)
+        rep["create"] = {"rc": crc, "tail": (co[:800] + "\n…TRUNC…\n" + co[-300:]) if len(co) > 1200 else co}
         # web is the toolchain-independent compile gate (Dart kernel + bundle);
         # windows additionally exercises plugin C++ builds — measured:
         # connectivity_plus's Windows plugin fails on its own headers with
@@ -657,7 +658,9 @@ def main():
         for plat in ("web", "windows"):
             rc, o = sh(f'"{fl}" build {plat} --release', proj, 1200)
             rep["build"][plat] = "pass" if rc == 0 else f"fail rc={rc}"
-            rep[f"build_tail_{plat}"] = o[-300:]
+            # Tool crashes put the exception at the TOP of output; compiler
+            # errors sit at the BOTTOM — capture both ends.
+            rep[f"build_tail_{plat}"] = (o[:1500] + "\n…TRUNC…\n" + o[-500:]) if len(o) > 2000 else o
             print(f"== build {plat}: {rep['build'][plat]}", flush=True)
 
     open(os.path.join(HERE, "scaffold_repair", f"repair_report_{stamp}.json"), "w")\
