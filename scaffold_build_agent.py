@@ -105,9 +105,15 @@ def process_run(args, key, token, c):
                             capture_output=True, text=True, timeout=600,
                             encoding="utf-8", errors="replace").returncode
         evidence["dependency_resolution"]["initial_pub_get"] = "pass" if rc == 0 else f"fail rc={rc}"
+        # Contract registry → repair arbitration. Written outside the file
+        # walk (scaffold_repair/ is excluded from reported artifacts).
+        cpath = os.path.join(HERE, "scaffold_repair", f"contracts_{run_id}.json")
+        os.makedirs(os.path.dirname(cpath), exist_ok=True)
+        open(cpath, "w", encoding="utf-8").write(json.dumps(c.get("contracts") or {}))
         rep = subprocess.run([sys.executable, os.path.join(HERE, "scaffold_repair.py"),
                               "--dir", workdir, "--model", args.model, "--build",
-                              "--max-calls", "45", "--max-passes", "5"],
+                              "--max-calls", "45", "--max-passes", "5",
+                              "--contracts", cpath],
                              capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=7200)
         print(rep.stdout[-4000:], flush=True)
@@ -129,8 +135,13 @@ def process_run(args, key, token, c):
         evidence["dependency_resolution"]["manifest_valid"] = not any(
             "sanitized" in m for m in r.get("mechanical", []))
         b = r.get("build", {})
+        # First-pass analyzer truth — the generator's unassisted output,
+        # measured separately from what repair later rescues.
+        init_e = next((p.get("errors") for p in r.get("passes", [])
+                       if p.get("phase") == "start"), None)
         evidence["validation"] = {
             "analyze_errors": r["final_errors"], "analyze_warnings": r["final_warnings"],
+            "initial_errors": init_e,
             "build": b,
             "validation_passed": r["final_errors"] == 0,
             "build_passed": bool(b) and all(b.get(k) == "pass" for k in ("web", "windows")),
