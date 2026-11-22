@@ -224,19 +224,37 @@ def locator_closure(root_types, types):
     return order, uncovered
 
 
-def emit_locator(order, types, pkg):
-    """Mechanical composition root — static fields in dependency order."""
+def emit_locator(order, types, pkg, prev_loc=None):
+    """Mechanical composition root — static fields in dependency order.
+
+    Monotonic: `static final` lines the previous locator already proved are
+    kept VERBATIM — a type whose constructor closure went uncovered this pass
+    must not silently disappear (measured: PackingTemplateScreen dropped at
+    pass 3 -> new undefined_getter on main.dart). New types append only."""
+    kept, have = [], set()
+    if prev_loc:
+        for m in re.finditer(r"static final (\w+) (\w+) = (.*?);", prev_loc):
+            kept.append(f"  static final {m.group(1)} {m.group(2)} = {m.group(3)};")
+            have.add(m.group(1))
     lines = [f"// Composition root — single owner of the dependency graph.",
              f"class ServiceLocator {{\n  ServiceLocator._();"]
+    lines += kept
     for t in order:
+        if t in have: continue
         nm = t[0].lower() + t[1:]
         args = ", ".join((f"{n}: {pt[0].lower() + pt[1:]}" if nd else pt[0].lower() + pt[1:])
                          for n, pt, nd in types[t]["params"])
         lines.append(f"  static final {t} {nm} = {t}({args});")
+        have.add(t)
     lines.append("}")
-    imps = sorted({types[t]["file"] for t in order})
-    body = "\n".join(f"import 'package:{pkg}/{re.sub(r'^lib/', '', i)}';" for i in imps) + "\n\n" + "\n".join(lines) + "\n"
-    return body, {t: t[0].lower() + t[1:] for t in order}
+    prev_imps = set(re.findall(r"import '([^']+)';", prev_loc or ""))
+    new_imps = {f"package:{pkg}/{re.sub(r'^lib/', '', types[t]['file'])}"
+                for t in have if t in types}
+    imps = sorted(prev_imps | new_imps)
+    body = "\n".join(f"import '{i}';" for i in imps) + "\n\n" + "\n".join(lines) + "\n"
+    lm = {m.group(1): m.group(2) for m in re.finditer(r"static final (\w+) (\w+) =", "\n".join(kept))}
+    lm.update({t: t[0].lower() + t[1:] for t in order if t in types})
+    return body, lm
 
 
 def digest_file(path, content):
@@ -445,9 +463,9 @@ def main():
             ctor_roots |= set(re.findall(r"static final (\w+) \w+ =", files[locator_path]))
         if ctor_roots:
             order, uncovered = locator_closure(ctor_roots, types)
-            if order:
-                body, locator_map = emit_locator(order, types, pkg)
+            if order or locator_path in files:
                 prev_loc = files.get(locator_path)
+                body, locator_map = emit_locator(order, types, pkg, prev_loc)
                 os.makedirs(os.path.dirname(os.path.join(proj, locator_path)), exist_ok=True)
                 open(os.path.join(proj, locator_path), "w", encoding="utf-8").write(body)
                 files[locator_path] = body
