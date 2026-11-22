@@ -60,6 +60,11 @@ def which(x):
 DIAG_RE = re.compile(
     r"^\s*(error|warning|info|lint)\s+-\s+(.*?)\s+-\s+(.+?):(\d+):(\d+)\s+-\s+(\S+)\s*$")
 
+# sdk:-sourced dev deps can't be resolved by `pub add` (no pub.dev version) —
+# inject the YAML block directly. pub.dev-hosted dev deps use pub add --dev.
+SDK_DEV_DEPS = {"flutter_test": "  flutter_test:\n    sdk: flutter\n"}
+PUB_DEV_DEPS = {"test"}
+
 
 def analyze(fl, proj):
     """Return (errors:[{file,line,code,msg}], warnings:int) via flutter analyze.
@@ -244,6 +249,7 @@ def main():
            "passes": [], "model_calls": 0, "reverted": [], "repaired": []}
     sh(f'"{fl}" pub get', proj, 600)
     calls = 0
+    solo_fails = {}   # per-file reverted solo repairs — cap stops re-burning
 
     for p in range(1, args.max_passes + 1):
         errs, warns = analyze(fl, proj)
@@ -277,14 +283,51 @@ def main():
                 sym = (m.group(1) if m and m.group(1) else None) or tname
                 derived.setdefault(decl[tname], []).append(
                     f"callers require '{sym}' on type '{tname}' (used at {e['file']}:{e['line']}) — add the missing member or compatible API")
+            # undefined_named_parameter names a PARAM, not a type — resolve
+            # the callee by the constructor call on the caller's error line
+            # and route the fix to the CALLEE: it must grow the parameter the
+            # caller already passes. (Caller-side repairs deadlock — dropping
+            # the arg loses the feature; pair-repair can't find the mate
+            # because no type name appears in the diagnostic.)
+            if e["code"] == "undefined_named_parameter":
+                pm2 = re.search(r"parameter '(\w+)'", e["msg"])
+                sl = files.get(e["file"], "").splitlines()
+                i2 = e["line"] - 1
+                if pm2 and 0 <= i2 < len(sl):
+                    # The diagnostic points at the ARGUMENT line — the callee
+                    # constructor is the innermost Type( whose paren encloses
+                    # it. Walk backward; a line with net-open parens holds the
+                    # enclosing call. (Multi-line calls: `PhotoNote(\n args…)`.)
+                    depth, callee2 = 0, None
+                    for j in range(i2, max(-1, i2 - 8), -1):
+                        depth += sl[j].count(")") - sl[j].count("(")
+                        if depth < 0:
+                            for cm3 in re.finditer(r"\b([A-Z]\w*)\s*\(", sl[j]):
+                                if cm3.group(1) in decl:
+                                    callee2 = cm3.group(1)
+                            if callee2: break
+                    if callee2 and decl[callee2] != e["file"]:
+                        derived.setdefault(decl[callee2], []).append(
+                            f"callers pass named parameter '{pm2.group(1)}' to '{callee2}()' "
+                            f"(at {e['file']}:{e['line']}) — add a matching named constructor "
+                            f"parameter (e.g. 'this.{pm2.group(1)}' with a suitable type/optional)")
             um2 = re.search(r"'package:(\w+)/", e["msg"])
-            if e["code"] in ("uri_does_not_exist", "uri_doesnt_exist") and um2 and \
-               um2.group(1) not in ("flutter", "flutter_test", pkg):
-                derived.setdefault("pubspec.yaml", []).append(
-                    f"dependency '{um2.group(1)}' is imported but not declared — add it to dependencies with a real pub.dev version")
+            if e["code"] in ("uri_does_not_exist", "uri_doesnt_exist") and um2:
+                pkn = um2.group(1)
+                if pkn in SDK_DEV_DEPS or pkn in PUB_DEV_DEPS:
+                    derived.setdefault("pubspec.yaml", []).append(
+                        f"dev import '{pkn}' undeclared — declare it under dev_dependencies" +
+                        (" (sdk: flutter)" if pkn in SDK_DEV_DEPS else ""))
+                elif pkn not in ("flutter", pkg):
+                    derived.setdefault("pubspec.yaml", []).append(
+                        f"dependency '{pkn}' is imported but not declared — add it to dependencies with a real pub.dev version")
         targets = sorted(set(by_file) | set(derived),
                          key=lambda f: (tier(f), -(len(by_file.get(f, [])) + len(derived.get(f, [])))))
         missing_pkgs = re.findall(r"dependency '(\w+)'", "\n".join(d for dl in derived.values() for d in dl))
+        sdk_dev = [pk for pk in SDK_DEV_DEPS
+                   if any(f"'{pk}'" in d for dl in derived.values() for d in dl)]
+        pub_dev = [pk for pk in PUB_DEV_DEPS
+                   if any(f"'{pk}'" in d for dl in derived.values() for d in dl)]
 
         # Composition root: constructor-arg errors mean callers are asked to
         # fabricate a dependency graph — trace ctor param types transitively
@@ -385,16 +428,86 @@ def main():
                         files[target] = orig
             if mech_fixed:
                 continue
-            if target == "pubspec.yaml" and missing_pkgs:
-                rc, o = sh(f'"{fl}" pub add ' + " ".join(missing_pkgs), proj, 600)
+            # missing_required_argument: when the required param's TYPE is
+            # owned by the composition root, inject `name: ServiceLocator.x`
+            # at the call site — deterministic, no model call. Measured
+            # class: UI files calling TaskList(repository-required ctor).
+            if locator_map and target in files and target.endswith(".dart"):
+                misses = [e for e in cur if e["code"] == "missing_required_argument"]
+                if misses:
+                    lines = files[target].splitlines(keepends=True)
+                    orig2 = "".join(lines)
+                    applied = False
+                    for e in misses:
+                        pm = re.search(r"parameter '(\w+)'", e["msg"])
+                        i = e["line"] - 1
+                        if not pm or not (0 <= i < len(lines)): continue
+                        pname = pm.group(1)
+                        tm = re.search(r"\b([A-Z]\w*)\s*\(", lines[i])
+                        if not tm or tm.group(1) not in types: continue
+                        t = tm.group(1)
+                        ptype = next((pt for n, pt, _nd in types[t]["params"] if n == pname), None)
+                        if ptype not in locator_map: continue
+                        lines[i] = re.sub(r"\bconst\s+(?=\S*\b" + re.escape(t) + r"\s*\()", "",
+                                          lines[i], count=1)
+                        lines[i] = re.sub(r"(\b" + re.escape(t) + r"\s*\()",
+                                          r"\1" + pname + ": ServiceLocator." + locator_map[ptype] + ", ",
+                                          lines[i], count=1)
+                        applied = True
+                    if applied:
+                        newc = "".join(lines)
+                        imp = f"import 'package:{pkg}/services/service_locator.dart';"
+                        if imp not in newc:
+                            im = re.search(r"^import .*;\s*$", newc, re.M)
+                            newc = (imp + "\n" + newc) if not im else newc[:im.end()] + "\n" + imp + newc[im.end():]
+                        open(os.path.join(proj, target), "w", encoding="utf-8").write(newc)
+                        files[target] = newc
+                        e2, _ = analyze(fl, proj)
+                        if len(e2) < len(errs):
+                            rep["repaired"].append(target + " (locator-arg)")
+                            print(f"   .. {target}: locator-arg -> total {len(errs)}->{len(e2)}", flush=True)
+                            errs = e2
+                            rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+                            continue
+                        open(os.path.join(proj, target), "w", encoding="utf-8").write(orig2)
+                        files[target] = orig2
+            if target == "pubspec.yaml" and (missing_pkgs or sdk_dev or pub_dev):
+                # sdk: dev deps (flutter_test) can't be pub-added — inject the
+                # YAML block; pub.dev dev deps (test) resolve via pub add --dev.
+                if sdk_dev:
+                    psp = os.path.join(proj, "pubspec.yaml")
+                    txt = open(psp, encoding="utf-8").read()
+                    blk = "".join(SDK_DEV_DEPS[pk] for pk in sdk_dev
+                                  if not re.search(r"^\s*" + re.escape(pk) + r"\s*:", txt, re.M))
+                    if blk:
+                        if re.search(r"^dev_dependencies:\s*$", txt, re.M):
+                            txt = re.sub(r"(^dev_dependencies:\s*$)",
+                                         r"\1\n" + blk.rstrip("\n"), txt, count=1, flags=re.M)
+                        else:
+                            txt = txt.rstrip() + "\ndev_dependencies:\n" + blk
+                        open(psp, "w", encoding="utf-8").write(txt)
+                rc = 0
+                if missing_pkgs:
+                    rc, _o = sh(f'"{fl}" pub add ' + " ".join(missing_pkgs), proj, 600)
+                if pub_dev:
+                    rc2, _o2 = sh(f'"{fl}" pub add --dev ' + " ".join(pub_dev), proj, 600)
+                    rc = rc or rc2
+                if sdk_dev and not missing_pkgs and not pub_dev:
+                    sh(f'"{fl}" pub get', proj, 600)
                 e2, _ = analyze(fl, proj)
-                if rc == 0 and len(e2) < len(errs):
-                    rep["repaired"].append("pubspec.yaml (pub add " + " ".join(missing_pkgs) + ")")
-                    print(f"   .. pubspec.yaml: pub add {' '.join(missing_pkgs)} -> total {len(errs)}->{len(e2)}", flush=True)
+                if len(e2) < len(errs):
+                    rep["repaired"].append("pubspec.yaml (deps: " + ", ".join(missing_pkgs + pub_dev + sdk_dev) + ")")
+                    print(f"   .. pubspec.yaml: deps {missing_pkgs + pub_dev + sdk_dev} -> total {len(errs)}->{len(e2)}", flush=True)
                     errs = e2
                     rep["passes"].append({"pass": p, "file": "pubspec.yaml", "errors_after": len(errs)})
                     continue
-                print(f"   .. pubspec.yaml: pub add failed ({o.strip().splitlines()[-1] if o.strip() else rc}) — falling back to model", flush=True)
+                print(f"   .. pubspec.yaml: dep fixes did not improve — falling back to model", flush=True)
+            if solo_fails.get(target, 0) >= 2:
+                # twice reverted solo — don't burn a third identical call;
+                # paired repair below still gets a shot with callee context.
+                print(f"   .. {target}: solo-fail cap reached — deferred to paired repair", flush=True)
+                pass_reverted.append(target)
+                continue
             content = files.get(target, "")
             digests = "\n".join(digest_file(f, c) for f, c in files.items() if f != target)[:2400]
             rules = ("Output ONLY the complete corrected file content — no preamble, no fences, no commentary. "
@@ -443,6 +556,7 @@ def main():
                 files[target] = bak
                 rep["reverted"].append(target)
                 pass_reverted.append(target)
+                solo_fails[target] = solo_fails.get(target, 0) + 1
                 print(f"   .. {target}: {len(cur)}+{len(dlist)} diags -> REVERTED (total {len(errs)}->{len(e2)})", flush=True)
             else:
                 rep["repaired"].append(target)
