@@ -60,6 +60,22 @@ def main():
     framework = c.get("framework")
     print(f"claimed run {args.run}: {len(files)} files, framework={framework}", flush=True)
 
+    # Flutter layout normalization — a manifest emitted before the lib/
+    # constraint lands Dart files at root (data/, services/, ui/) whose
+    # package: URIs can never resolve. Moving under lib/ fixes the URIs
+    # without touching content (measured cascade: run af2dccee).
+    if framework == "flutter":
+        moved = {}
+        for p, content in files.items():
+            np = p
+            if p.endswith(".dart") and not p.startswith(("lib/", "test/")):
+                np = "lib/" + p
+            moved[np] = content
+        if set(moved) != set(files):
+            print(f"lib/ normalization: {len(files)} -> {len(moved)} paths "
+                  f"({sum(1 for p in files if ('lib/'+p) in moved)})", flush=True)
+            files = moved
+
     workdir = os.path.join(HERE, "agent_workdir", args.run)
     os.makedirs(workdir, exist_ok=True)
     for p, content in files.items():
