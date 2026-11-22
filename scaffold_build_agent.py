@@ -17,7 +17,7 @@ def sha256_files(files):
 def req2(m, p, b=None, key=None, token=None):
     """req() with service-key support — CI auth is x-internal-key, not a user JWT."""
     import urllib.request, urllib.error
-    h = {"Content-Type": "application/json", "User-Agent": "scaffold-build-agent"}
+    h = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
     if key: h["x-internal-key"] = key
     elif token: h["Authorization"] = "Bearer " + token
     try:
@@ -30,35 +30,12 @@ def req2(m, p, b=None, key=None, token=None):
         try: return e.code, json.loads(e.read() or b"{}")
         except Exception: return e.code, {}
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--run", default="", help="runId; omit to claim the oldest pending run")
-    ap.add_argument("--key", default=os.environ.get("PANTHERAHIVE_INTERNAL_KEY", ""),
-                    help="service key (x-internal-key); JWT login used if absent")
-    ap.add_argument("--model", default=MODEL)
-    args = ap.parse_args()
-
-    token = None
-    if not args.key:
-        s, d = req("POST", "/api/auth/login",
-                   {"email": os.environ.get("RG_EMAIL", "rgf51795220210@pantherahive.test"),
-                    "password": os.environ.get("RG_PASSWORD", "Gate1234!")})
-        token = d.get("token")
-        if not token: print("login failed:", s, d); sys.exit(1)
-
-    # 1) Claim — atomic; a second agent gets not_claimable. No runId = claim
-    # the oldest pending run (scheduled-runner self-serve mode).
-    s, c = req2("POST", "/api/internal/scaffold-claim",
-                {"runId": args.run, "agent": f"gha-{os.environ.get('GITHUB_RUN_ID') or os.getpid()}"},
-                key=args.key or None, token=token)
-    if c.get("nothing_pending"):
-        print("no pending runs — nothing to do"); sys.exit(0)
-    if s != 200 or not c.get("ok"):
-        print("claim failed:", s, c); sys.exit(1)
-    args.run = c["runId"]
+def process_run(args, key, token, c):
+    """Validate+repair one claimed run and report verified content."""
+    run_id = c["runId"]
     files = {f["path"]: f["content"] for f in c["files"]}
     framework = c.get("framework")
-    print(f"claimed run {args.run}: {len(files)} files, framework={framework}", flush=True)
+    print(f"claimed run {run_id}: {len(files)} files, framework={framework}", flush=True)
 
     # Flutter layout normalization — a manifest emitted before the lib/
     # constraint lands Dart files at root (data/, services/, ui/) whose
@@ -72,11 +49,10 @@ def main():
                 np = "lib/" + p
             moved[np] = content
         if set(moved) != set(files):
-            print(f"lib/ normalization: {len(files)} -> {len(moved)} paths "
-                  f"({sum(1 for p in files if ('lib/'+p) in moved)})", flush=True)
+            print(f"lib/ normalization applied to {len(files)} paths", flush=True)
             files = moved
 
-    workdir = os.path.join(HERE, "agent_workdir", args.run)
+    workdir = os.path.join(HERE, "agent_workdir", run_id)
     os.makedirs(workdir, exist_ok=True)
     for p, content in files.items():
         dest = os.path.join(workdir, p)
@@ -90,18 +66,16 @@ def main():
     if framework == "flutter":
         fl = which("flutter")
         if not fl: print("flutter not on PATH"); sys.exit(1)
-        rc, out = subprocess.run(f'"{fl}" pub get', cwd=workdir, shell=True,
-                                 capture_output=True, text=True, timeout=600,
-                                 encoding="utf-8", errors="replace"), None
-        rc = rc.returncode
+        rc = subprocess.run(f'"{fl}" pub get', cwd=workdir, shell=True,
+                            capture_output=True, text=True, timeout=600,
+                            encoding="utf-8", errors="replace").returncode
         evidence["dependency_resolution"]["initial_pub_get"] = "pass" if rc == 0 else f"fail rc={rc}"
-        # 2) Bounded repair loop (dependency-resolution + validation inside).
         rep = subprocess.run([sys.executable, os.path.join(HERE, "scaffold_repair.py"),
                               "--dir", workdir, "--model", args.model, "--build"],
                              capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=7200)
         print(rep.stdout[-4000:], flush=True)
-        print(rep.stderr[-1000:], file=sys.stderr, flush=True)
+        if rep.stderr: print(rep.stderr[-1000:], file=sys.stderr, flush=True)
         reports = sorted(glob.glob(os.path.join(HERE, "scaffold_repair", "repair_report_*.json")),
                          key=os.path.getmtime)
         if not reports: print("no repair report produced"); sys.exit(1)
@@ -124,14 +98,10 @@ def main():
             for fn in fns:
                 full = os.path.join(root, fn)
                 rel = os.path.relpath(full, rep_dir).replace("\\", "/")
-                if rel.startswith(("build/", ".dart_tool/", "windows/", "web/", ".git/")): continue
+                if rel.startswith(("build/", ".dart_tool/", "windows/", "web/", ".git/",
+                                   "scaffold_repair", "agent_workdir")): continue
                 try: files[rel] = open(full, encoding="utf-8").read()
                 except Exception: pass
-        # Only ship files the agent can vouch for — keep the generated set
-        # plus repair-added files (e.g. service_locator.dart), drop junk.
-        keep = {p: c for p, c in files.items()
-                if not p.startswith(("scaffold_repair", "agent_workdir"))}
-        files = keep
     else:
         print(f"framework {framework}: no toolchain lane yet — reporting unverified")
         evidence["validation"] = {"note": "no toolchain lane for this framework"}
@@ -139,9 +109,42 @@ def main():
     digest = sha256_files(files)
     print(f"reporting {len(files)} files sha256={digest}", flush=True)
     s, rr = req2("POST", "/api/internal/scaffold-report",
-                 {"runId": args.run, "files": files, "evidence": evidence, "sha256": digest},
-                 key=args.key or None, token=token)
+                 {"runId": run_id, "files": files, "evidence": evidence, "sha256": digest},
+                 key=key or None, token=token)
     print("report:", s, json.dumps(rr)[:600], flush=True)
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", default="", help="runId; omit to drain the pending queue")
+    ap.add_argument("--key", default=os.environ.get("PANTHERAHIVE_INTERNAL_KEY", ""),
+                    help="service key (x-internal-key); JWT login used if absent")
+    ap.add_argument("--model", default=MODEL)
+    args = ap.parse_args()
+
+    token = None
+    if not args.key:
+        s, d = req("POST", "/api/auth/login",
+                   {"email": os.environ.get("RG_EMAIL", "rgf51795220210@pantherahive.test"),
+                    "password": os.environ.get("RG_PASSWORD", "Gate1234!")})
+        token = d.get("token")
+        if not token: print("login failed:", s, d); sys.exit(1)
+
+    # Queue-drain mode: a specific --run processes once; no --run means
+    # claim-next in a loop until the pending queue is empty — one dispatch
+    # drains all parked runs, so dispatch-on-handoff never loses work.
+    single = bool(args.run)
+    while True:
+        s, c = req2("POST", "/api/internal/scaffold-claim",
+                    {"runId": args.run, "agent": f"gha-{os.environ.get('GITHUB_RUN_ID') or os.getpid()}"},
+                    key=args.key or None, token=token)
+        if c.get("nothing_pending"):
+            print("queue drained — nothing pending" if not single else "nothing pending")
+            break
+        if s != 200 or not c.get("ok"):
+            print("claim failed:", s, c); sys.exit(1)
+        process_run(args, args.key, token, c)
+        if single: break
+        args.run = ""  # claim-next on the next drain iteration
 
 if __name__ == "__main__":
     main()
