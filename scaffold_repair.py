@@ -336,6 +336,7 @@ def main():
         # and hand it a derived diagnostic so the callee gains the member.
         # package: URI misses route to pubspec.yaml (declare the dependency).
         derived = {}
+        synth_targets = []
         decl = {}
         for f, c in files.items():
             for mm in re.finditer(r"^(?:abstract\s+)?(?:class|enum|mixin)\s+(\w+)", c, re.M):
@@ -379,10 +380,29 @@ def main():
                             f"callers pass named parameter '{pm2.group(1)}' to '{callee2}()' "
                             f"(at {e['file']}:{e['line']}) — add a matching named constructor "
                             f"parameter (e.g. 'this.{pm2.group(1)}' with a suitable type/optional)")
-            um2 = re.search(r"'package:(\w+)/", e["msg"])
+            # Type referenced but declared NOWHERE — genuinely missing
+            # functionality, not drift. In a model file the fix is to declare
+            # the class where it's used (TripItem case); elsewhere it stays a
+            # caller-side repair. Evidence required: the analyzer must confirm
+            # improvement or the change reverts like any other.
+            ut = re.search(r"Undefined (?:class|name) '(\w+)'|The name '(\w+)' isn't a type", e["msg"])
+            utn = (ut.group(1) or ut.group(2)) if ut else None
+            if utn and utn not in decl and e["code"] in (
+                    "undefined_class", "undefined_identifier", "non_type_as_type_argument",
+                    "undefined_method") and tier(e["file"]) <= 1:
+                derived.setdefault(e["file"], []).append(
+                    f"type '{utn}' is referenced but declared nowhere in the project — "
+                    f"DECLARE it in this file matching how call sites use it")
+            um2 = re.search(r"'package:(\w+)/([^']*)'", e["msg"])
             if e["code"] in ("uri_does_not_exist", "uri_doesnt_exist") and um2:
-                pkn = um2.group(1)
-                if pkn in SDK_DEV_DEPS or pkn in PUB_DEV_DEPS:
+                pkn, relp = um2.group(1), um2.group(2)
+                if pkn == pkg:
+                    # same-package URI miss = a file the generator REFERENCED
+                    # but never wrote — synthesized below (bounded), and kept
+                    # only if the analyzer confirms it satisfies the callers.
+                    if relp.endswith(".dart"):
+                        synth_targets.append("lib/" + relp)
+                elif pkn in SDK_DEV_DEPS or pkn in PUB_DEV_DEPS:
                     derived.setdefault("pubspec.yaml", []).append(
                         f"dev import '{pkn}' undeclared — declare it under dev_dependencies" +
                         (" (sdk: flutter)" if pkn in SDK_DEV_DEPS else ""))
@@ -448,6 +468,56 @@ def main():
                     errs = e2
             if uncovered:
                 rep.setdefault("locator_uncovered", []).extend(sorted(uncovered))
+
+        # Missing-file synthesis — bounded (≤2/pass), reference-checked: the
+        # model writes a file callers already import, implementing ONLY the
+        # contract the usage sites imply. The analyzer is the evidence gate:
+        # no improvement -> the file is deleted, never kept as a guess. This
+        # is the fix for the "referenced but never generated" class
+        # (PathProviderService: imported by 3 files, written by none).
+        for relp in synth_targets[:2]:
+            if calls >= args.max_calls or os.path.isfile(os.path.join(proj, relp)):
+                continue
+            imp = f"package:{pkg}/{relp[4:]}"
+            usage = []
+            for f2, c2 in files.items():
+                if imp not in c2: continue
+                for e in errs:
+                    if e["file"] == f2:
+                        usage.append(f"{f2}:{e['line']}: {e['msg']}")
+                for l2 in c2.splitlines():
+                    if re.search(r"\b[A-Z]\w*(?:Service|Provider|Repository|Helper|Manager|Client|Controller|Store|Dao|Data)\b", l2):
+                        usage.append(f"{f2}: {l2.strip()[:120]}")
+            digests = "\n".join(digest_file(f, c) for f, c in files.items())[:2000]
+            prompt = (f"You are creating ONE missing file in a Flutter project — callers import "
+                      f"'{imp}' but the file was never generated.\n\n"
+                      f"CREATE FILE: {relp}\n\n"
+                      f"HOW CALLERS USE IT (infer the contract from these sites):\n" +
+                      "\n".join(usage[:45]) + "\n\n"
+                      f"SIBLING DECLARATIONS:\n{digests}\n\n"
+                      f"RULES: Implement ONLY the classes/members callers reference — infer the "
+                      f"contract from usage sites. Output ONLY the complete file content, no fences "
+                      f"or commentary. Null-safe Dart 3. Project imports as 'package:{pkg}/<path under lib/>'.")
+            s, r = req("POST", "/api/make/model/run",
+                       {"prompt": prompt, "model": args.model, "maxTokens": 4096}, token=token)
+            calls += 1
+            nc = clean(r.get("text", "") if s == 200 else "")
+            if len(nc) < 40:
+                continue
+            os.makedirs(os.path.dirname(os.path.join(proj, relp)), exist_ok=True)
+            open(os.path.join(proj, relp), "w", encoding="utf-8").write(nc)
+            files[relp] = nc
+            e2, _ = analyze(fl, proj)
+            if len(e2) >= len(errs):
+                os.remove(os.path.join(proj, relp))
+                files.pop(relp, None)
+                rep["reverted"].append(relp + " (synthesized)")
+                print(f"   .. {relp}: synthesized but no improvement ({len(errs)}->{len(e2)}) — removed", flush=True)
+            else:
+                rep["repaired"].append(relp + " (synthesized missing file)")
+                print(f"   .. {relp}: synthesized -> total {len(errs)}->{len(e2)}", flush=True)
+                errs = e2
+            rep["passes"].append({"pass": p, "file": relp + " (synth)", "errors_after": len(errs)})
 
         pass_reverted = []
         for target in targets:
