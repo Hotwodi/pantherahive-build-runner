@@ -1092,6 +1092,20 @@ def main():
         if rep["entry_point"] in ("missing", "scaffold_template") and calls < args.max_calls:
             csumm = "\n".join(f"{p}: {s}" for p, s in cj.items())[:1800] if args.contracts else ""
             digests = "\n".join(digest_file(f, c) for f, c in files.items())[:1600]
+            # The scaffold widget test (or any sibling test) may already pump a
+            # root widget by name — a synthesized main that names its root
+            # anything else, or gives it required args, fails analyze on the
+            # TEST file. Detect the expected invocation and pin the signature.
+            test_src = "\n".join(c for p, c in files.items()
+                                 if p.startswith("test/") and p.endswith(".dart"))
+            root_call = re.search(r"pumpWidget\(\s*(?:const\s+)?(\w+)\s*\(([^)]*)\)", test_src)
+            root_rule = ""
+            if root_call and not root_call.group(2).strip():
+                root_rule = (f" The existing widget test invokes `const {root_call.group(1)}()` "
+                             f"with NO arguments — name the root widget {root_call.group(1)} and "
+                             f"give it a const constructor with no required parameters; perform "
+                             f"async service initialization inside the widget tree (FutureBuilder "
+                             f"or async initState) so that no-arg const construction stays valid.")
             prompt = (f"Write ONLY lib/main.dart for the Flutter project '{pkg}' — the manifest "
                       f"omitted the entry point.\n\nFILE CONTRACTS:\n{csumm}\n\n"
                       f"SIBLING DECLARATIONS:\n{digests}\n\n"
@@ -1099,7 +1113,7 @@ def main():
                       f"needs using ONLY the declared signatures — await async factories/services "
                       f"inside main() before runApp (add WidgetsFlutterBinding.ensureInitialized() "
                       f"when awaiting). A const ctor on the root widget is allowed only if its "
-                      f"constructor is const in the sibling source. imports use "
+                      f"constructor is const in the sibling source.{root_rule} imports use "
                       f"'package:{pkg}/<path under lib/>'. Output the complete file in one fenced "
                       f"dart block. No preamble.")
             s, r = req("POST", "/api/make/model/run",
