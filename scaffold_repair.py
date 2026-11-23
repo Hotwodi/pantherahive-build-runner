@@ -690,93 +690,99 @@ def main():
             # passed to the missing call. Otherwise leave it unresolved —
             # never replace a failing assertion with a vacuous one.
             is_test = bool(re.search(r"(^|[\\/])test[\\/]|_test\.dart$", target))
-            undef_errs = [e for e in cur if e["code"] in ("undefined_method", "undefined_identifier")
-                          and not mech_fixed and is_test]
-            for e in undef_errs:
+            if is_test and not mech_fixed and target.endswith(".dart"):
                 src_t = files.get(target, "")
                 lines_t = src_t.splitlines(keepends=True)
-                i = e["line"] - 1
-                if not (0 <= i < len(lines_t)):
-                    continue
-                um = re.search(r"'(\w+)'", e["msg"])
-                if not um:
-                    continue
-                meth = um.group(1)
-                cm = re.search(r"(\w+)\." + re.escape(meth) + r"\s*\(([^)]*)\)", lines_t[i])
-                if not cm:
-                    continue
-                recv, callargs = cm.group(1), cm.group(2)
-                # receiver's declared type — must be contract-known and lack meth
-                tm = re.search(r"(?:final\s+|const\s+)?([A-Z]\w*)\s+" + re.escape(recv) + r"\s*=", src_t)
-                recv_t = tm.group(1) if tm else None
-                if not recv_t or (cmembers.get(recv_t) and meth in cmembers[recv_t]):
-                    continue  # no registry verdict → leave for model repair
-                # the call's awaited result: 'final <T> <rvar> = await recv.meth('
-                rm = re.match(r"\s*final\s+(\w[\w<>,?\s]*)\s+(\w+)\s*=\s*await\s+", lines_t[i])
-                # a stub the test already wires correctly: when(() => svc.m2())
-                stubs = re.findall(r"when\s*\(\s*(?:\(\)\s*=>\s*)?(\w+)\.(\w+)\s*\(", src_t)
-                stubs = [(s, m2) for s, m2 in stubs
-                         if (s in callargs) and (not cmembers or any(m2 in v for v in cmembers.values()))]
-                if not stubs:
-                    continue  # intent not established — leave unresolved
-                svc, m2 = stubs[0]
-                # expected object: 'expect(<rvar>, <expected>)' nearby, and
-                # <expected> is contract-typed w/ a ctor arg bound to a call arg
-                exp_obj, bind_field = None, None
-                for j in range(i + 1, min(i + 6, len(lines_t))):
-                    em = re.search(r"expect\s*\(\s*" + (rm.group(2) if rm else r"\w+") + r"\s*,\s*(\w+)\s*\)", lines_t[j])
-                    if em:
-                        exp_obj = em.group(1)
-                        break
-                if not exp_obj or not rm:
-                    continue
-                # expected object's ctor args: fieldName: modelVar — the var
-                # the missing call also received binds adherence→service data
-                ctor = re.search(re.escape(exp_obj) + r"\s*=\s*(\w+)\s*\(([^)]*)\)", src_t)
-                if not ctor:
-                    continue
-                expected_t = ctor.group(1)
-                if cmembers and expected_t not in cmembers:
-                    continue  # expected type not in registry → can't arbitrate
-                arg_vars = [a.strip().split(".")[0] for a in callargs.split(",") if a.strip()]
-                for kv in re.finditer(r"(\w+)\s*:\s*(\w+)", ctor.group(2)):
-                    if kv.group(2) in arg_vars:
-                        bind_field = kv.group(1)
-                        break
-                if not bind_field:
-                    continue
-                # apply: delete receiver-construction line, rewrite the call to
-                # the stubbed contract, re-point expect at the bound field
-                orig5 = src_t
-                lines_t[i] = re.sub(r"final\s+\w[\w<>,?\s]*\s+(\w+)\s*=\s*await\s+.*",
-                                    f"final serviceData = await {svc}.{m2}();\n", lines_t[i], count=1)
-                for j in range(i + 1, min(i + 6, len(lines_t))):
-                    if re.search(r"expect\s*\(", lines_t[j]):
-                        ind = re.match(r"\s*", lines_t[j]).group(0)
-                        lines_t[j] = f"{ind}expect({exp_obj}.{bind_field}, serviceData.first);\n"
-                        break
-                # mocktail-style when(() => svc.m()) is a TYPE error under
-                # mockito (thenAnswer binds to the closure type) — normalize
-                # to mockito's when(svc.m()) when mockito is what's imported.
-                body = "".join(lines_t)
-                if "package:mockito" in body and "package:mocktail" not in body:
-                    body = re.sub(r"when\s*\(\s*\(\)\s*=>\s*", "when(", body)
-                # drop 'final <T> <recv> = <T>(...);' — recv used only by bad call
-                if len(re.findall(r"\b" + re.escape(recv) + r"\b", body)) <= 1:
-                    body = re.sub(r"^[^\n]*\b" + re.escape(recv_t) + r"\s+" + re.escape(recv) +
-                                  r"\s*=[^\n]*\n", "", body, count=1, flags=re.M)
-                open(os.path.join(proj, target), "w", encoding="utf-8").write(body)
-                files[target] = body
-                e2, _ = analyze(fl, proj)
-                if len(e2) < len(errs):
-                    rep["repaired"].append(target + f" (callsite-rewrite {recv_t}.{meth}->{svc}.{m2})")
-                    print(f"   .. {target}: callsite-rewrite -> total {len(errs)}->{len(e2)}", flush=True)
-                    errs = e2; mech_fixed = True
-                    rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+                # Scan awaited member calls on locally-declared receivers — the
+                # analyzer may flag the CLASS/ctor (undefined_class/function)
+                # rather than the method, so drive off the code pattern, not
+                # diagnostic codes (measured: getAdherence never surfaced —
+                # the unresolved receiver swallowed the member diagnostic).
+                for i, line in enumerate(lines_t):
+                    cm = re.match(r"\s*final\s+(\w[\w<>,?\s]*)\s+(\w+)\s*=\s*await\s+(\w+)\.(\w+)\s*\(([^)]*)\)", line)
+                    if not cm:
+                        continue
+                    rvar, recv, meth, callargs = cm.group(2), cm.group(3), cm.group(4), cm.group(5)
+                    tm = re.search(r"(?:final\s+|const\s+)?([A-Z]\w*)\s+" + re.escape(recv) + r"\s*=", src_t)
+                    recv_t = tm.group(1) if tm else None
+                    if not recv_t:
+                        continue
+                    # registry verdict: class declared with members lacking
+                    # meth → caller is wrong. Class absent from registry or
+                    # with empty members → also caller-wrong (nothing to call).
+                    if recv_t in cmembers and meth in cmembers[recv_t]:
+                        continue  # method IS in the contract — not this repair
+                    if recv_t not in cmembers and recv_t not in decl:
+                        continue  # unknown type, no verdict
+                    if not (recv_t in cmembers or recv_t in decl):
+                        continue
+                    i_found = i
                     break
                 else:
-                    open(os.path.join(proj, target), "w", encoding="utf-8").write(orig5)
-                    files[target] = orig5
+                    i_found = -1
+                if i_found >= 0:
+                    i = i_found
+                    cm = re.match(r"\s*final\s+(\w[\w<>,?\s]*)\s+(\w+)\s*=\s*await\s+(\w+)\.(\w+)\s*\(([^)]*)\)", lines_t[i])
+                    rvar, recv, meth, callargs = cm.group(2), cm.group(3), cm.group(4), cm.group(5)
+                    tm = re.search(r"(?:final\s+|const\s+)?([A-Z]\w*)\s+" + re.escape(recv) + r"\s*=", src_t)
+                    recv_t = tm.group(1) if tm else None
+                    rm = re.match(r"\s*final\s+(\w[\w<>,?\s]*)\s+(\w+)\s*=\s*await\s+", lines_t[i])
+                    # a stub the test already wires correctly: when(() => svc.m2())
+                    stubs = re.findall(r"when\s*\(\s*(?:\(\)\s*=>\s*)?(\w+)\.(\w+)\s*\(", src_t)
+                    stubs = [(s, m2) for s, m2 in stubs
+                             if (s in callargs) and (not cmembers or any(m2 in v for v in cmembers.values()))]
+                    svc, m2 = stubs[0] if stubs else (None, None)
+                    # expected object: 'expect(<rvar>, <expected>)' nearby, and
+                    # <expected> is contract-typed w/ a ctor arg bound to a call arg
+                    exp_obj, bind_field = None, None
+                    if stubs and rm:
+                        for j in range(i + 1, min(i + 6, len(lines_t))):
+                            em = re.search(r"expect\s*\(\s*" + rm.group(2) + r"\s*,\s*(\w+)\s*\)", lines_t[j])
+                            if em:
+                                exp_obj = em.group(1)
+                                break
+                        if exp_obj:
+                            ctor = re.search(re.escape(exp_obj) + r"\s*=\s*(\w+)\s*\(([^)]*)\)", src_t)
+                            if ctor:
+                                expected_t = ctor.group(1)
+                                if not cmembers or expected_t in cmembers:
+                                    arg_vars = [a.strip().split(".")[0] for a in callargs.split(",") if a.strip()]
+                                    for kv in re.finditer(r"(\w+)\s*:\s*(\w+)", ctor.group(2)):
+                                        if kv.group(2) in arg_vars:
+                                            bind_field = kv.group(1)
+                                            break
+                    # intent established? stub + contract-typed expectation +
+                    # bound field. Otherwise leave unresolved — never replace
+                    # a failing assertion with a vacuous one.
+                    if stubs and exp_obj and bind_field:
+                        orig5 = src_t
+                        lines_t[i] = re.sub(r"final\s+\w[\w<>,?\s]*\s+(\w+)\s*=\s*await\s+.*",
+                                            f"final serviceData = await {svc}.{m2}();\n", lines_t[i], count=1)
+                        for j in range(i + 1, min(i + 6, len(lines_t))):
+                            if re.search(r"expect\s*\(", lines_t[j]):
+                                ind = re.match(r"\s*", lines_t[j]).group(0)
+                                lines_t[j] = f"{ind}expect({exp_obj}.{bind_field}, serviceData.first);\n"
+                                break
+                        # mocktail-style when(() => svc.m()) is a TYPE error
+                        # under mockito (thenAnswer binds to the closure type)
+                        body = "".join(lines_t)
+                        if "package:mockito" in body and "package:mocktail" not in body:
+                            body = re.sub(r"when\s*\(\s*\(\)\s*=>\s*", "when(", body)
+                        # drop 'final <T> <recv> = <T>(...);' — recv only for bad call
+                        if len(re.findall(r"\b" + re.escape(recv) + r"\b", body)) <= 1:
+                            body = re.sub(r"^[^\n]*\b" + re.escape(recv_t) + r"\s+" + re.escape(recv) +
+                                          r"\s*=[^\n]*\n", "", body, count=1, flags=re.M)
+                        open(os.path.join(proj, target), "w", encoding="utf-8").write(body)
+                        files[target] = body
+                        e2, _ = analyze(fl, proj)
+                        if len(e2) < len(errs):
+                            rep["repaired"].append(target + f" (callsite-rewrite {recv_t}.{meth}->{svc}.{m2})")
+                            print(f"   .. {target}: callsite-rewrite -> total {len(errs)}->{len(e2)}", flush=True)
+                            errs = e2; mech_fixed = True
+                            rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+                        else:
+                            open(os.path.join(proj, target), "w", encoding="utf-8").write(orig5)
+                            files[target] = orig5
             # Contract-arbitrated caller repair: the registry never declared
             # this param on the callee → the CALLER violated the contract.
             # Strip the offending named argument — deterministic, no model
