@@ -1070,12 +1070,63 @@ def main():
     print(f"== FINAL: {rep['final_errors']} errors, {w_final} warnings, {calls} model calls", flush=True)
 
     if rep["final_errors"] == 0 and args.build:
+        # Entry-point integrity — the analyzer cannot flag a MISSING main(),
+        # and `flutter create` masks it with a counter template whose build
+        # compiles the scaffold instead of the app (measured: ShelfScan
+        # generated 9 files and no lib/main.dart; its 'build' was vacuous).
+        # Synthesize a real entry point via the bounded repair channel, then
+        # flag scaffold-template mains so a vacuous compile can never read
+        # as a delivered application.
+        rep["entry_point"] = "generated" if any(
+            re.search(r"void\s+main\s*\(", c) for p, c in files.items() if p.endswith(".dart")
+        ) else "missing"
+        if rep["entry_point"] == "missing" and calls < args.max_calls:
+            csumm = "\n".join(f"{p}: {s}" for p, s in cj.items())[:1800] if args.contracts else ""
+            digests = "\n".join(digest_file(f, c) for f, c in files.items())[:1600]
+            prompt = (f"Write ONLY lib/main.dart for the Flutter project '{pkg}' — the manifest "
+                      f"omitted the entry point.\n\nFILE CONTRACTS:\n{csumm}\n\n"
+                      f"SIBLING DECLARATIONS:\n{digests}\n\n"
+                      f"RULES: void main() must construct the root widget and every service it "
+                      f"needs using ONLY the declared signatures — await async factories/services "
+                      f"inside main() before runApp (add WidgetsFlutterBinding.ensureInitialized() "
+                      f"when awaiting). A const ctor on the root widget is allowed only if its "
+                      f"constructor is const in the sibling source. imports use "
+                      f"'package:{pkg}/<path under lib/>'. Output the complete file in one fenced "
+                      f"dart block. No preamble.")
+            s, r = req("POST", "/api/make/model/run",
+                       {"prompt": prompt, "model": args.model, "maxTokens": 4096}, token=token)
+            calls += 1
+            text = r.get("text", "") if s == 200 else ""
+            mm = re.search(r"```[\w+-]*\n([\s\S]*?)\n?```", text)
+            if mm and re.search(r"void\s+main\s*\(", mm.group(1)):
+                os.makedirs(os.path.join(proj, "lib"), exist_ok=True)
+                cand = clean(mm.group(1))
+                open(os.path.join(proj, "lib", "main.dart"), "w", encoding="utf-8").write(cand)
+                files["lib/main.dart"] = cand
+                e2, _ = analyze(fl, proj)
+                if len(e2) == 0:
+                    rep["entry_point"] = "synthesized"
+                    rep["repaired"].append("lib/main.dart (synthesized entry point)")
+                    print("   .. lib/main.dart: synthesized entry point, still 0 errors", flush=True)
+                else:
+                    os.remove(os.path.join(proj, "lib", "main.dart"))
+                    del files["lib/main.dart"]
+                    rep["entry_point"] = "synthesis_reverted"
+                    rep["reverted"].append("lib/main.dart (synthesized entry point)")
+                    print(f"   .. lib/main.dart: synthesis reverted ({len(e2)} errors)", flush=True)
         try:
             import yaml as _y
             pkg2 = _y.safe_load(open(os.path.join(proj, "pubspec.yaml"), encoding="utf-8").read()).get("name", "app")
         except Exception:
             pkg2 = "app"
         crc, co = sh(f'"{fl}" create --project-name {pkg2} --platforms=windows,web .', proj, 300)
+        # If create had to supply main.dart, it supplied the counter template —
+        # a passing build then compiles scaffold code, not the app.
+        mp = os.path.join(proj, "lib", "main.dart")
+        if rep["entry_point"] in ("missing", "synthesis_reverted") and os.path.isfile(mp):
+            mc = open(mp, encoding="utf-8", errors="replace").read()
+            if "_counter" in mc or "You have pushed the button" in mc:
+                rep["entry_point"] = "scaffold_template"
         rep["create"] = {"rc": crc, "tail": (co[:800] + "\n…TRUNC…\n" + co[-300:]) if len(co) > 1200 else co}
         # web is the toolchain-independent compile gate (Dart kernel + bundle);
         # windows additionally exercises plugin C++ builds — measured:
