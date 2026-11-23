@@ -135,6 +135,11 @@ def process_run(args, key, token, c):
         evidence["dependency_resolution"]["manifest_valid"] = not any(
             "sanitized" in m for m in r.get("mechanical", []))
         b = r.get("build", {})
+        # Entry-point truth — 'missing'/'scaffold_template' means flutter
+        # create supplied the counter app: a passing build compiled the
+        # scaffold, not the generated application (measured: ShelfScan had
+        # no lib/main.dart — builds must not count as app verification).
+        ep = r.get("entry_point", "generated")
         # First-pass analyzer truth — the generator's unassisted output,
         # measured separately from what repair later rescues.
         init_e = next((p.get("errors") for p in r.get("passes", [])
@@ -143,8 +148,11 @@ def process_run(args, key, token, c):
             "analyze_errors": r["final_errors"], "analyze_warnings": r["final_warnings"],
             "initial_errors": init_e,
             "build": b,
+            "entry_point": ep,
+            "build_tails": {k: r.get(f"build_tail_{k}") for k in ("web", "windows") if r.get(f"build_tail_{k}")},
             "validation_passed": r["final_errors"] == 0,
-            "build_passed": bool(b) and all(b.get(k) == "pass" for k in ("web", "windows")),
+            "build_passed": bool(b) and all(b.get(k) == "pass" for k in ("web", "windows"))
+                            and ep not in ("missing", "synthesis_reverted", "scaffold_template"),
             "residual_error_classes": classify_residual(r.get("final_error_list")),
         }
         evidence["repair"] = {
