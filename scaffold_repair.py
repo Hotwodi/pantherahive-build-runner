@@ -1077,10 +1077,14 @@ def main():
         # Synthesize a real entry point via the bounded repair channel, then
         # flag scaffold-template mains so a vacuous compile can never read
         # as a delivered application.
-        rep["entry_point"] = "generated" if any(
-            re.search(r"void\s+main\s*\(", c) for p, c in files.items() if p.endswith(".dart")
-        ) else "missing"
-        if rep["entry_point"] == "missing" and calls < args.max_calls:
+        mains = [c for p, c in files.items() if p.endswith(".dart") and re.search(r"void\s+main\s*\(", c)]
+        # A reported artifact can itself contain the flutter-create counter
+        # template (an earlier workdir walk reports every file, main.dart
+        # included) — 'void main' present does NOT mean a real entry point.
+        rep["entry_point"] = (
+            "scaffold_template" if any("_counter" in c or "You have pushed the button" in c for c in mains)
+            else "generated" if mains else "missing")
+        if rep["entry_point"] in ("missing", "scaffold_template") and calls < args.max_calls:
             csumm = "\n".join(f"{p}: {s}" for p, s in cj.items())[:1800] if args.contracts else ""
             digests = "\n".join(digest_file(f, c) for f, c in files.items())[:1600]
             prompt = (f"Write ONLY lib/main.dart for the Flutter project '{pkg}' — the manifest "
@@ -1101,6 +1105,7 @@ def main():
             if mm and re.search(r"void\s+main\s*\(", mm.group(1)):
                 os.makedirs(os.path.join(proj, "lib"), exist_ok=True)
                 cand = clean(mm.group(1))
+                prev = files.get("lib/main.dart")
                 open(os.path.join(proj, "lib", "main.dart"), "w", encoding="utf-8").write(cand)
                 files["lib/main.dart"] = cand
                 e2, _ = analyze(fl, proj)
@@ -1109,8 +1114,12 @@ def main():
                     rep["repaired"].append("lib/main.dart (synthesized entry point)")
                     print("   .. lib/main.dart: synthesized entry point, still 0 errors", flush=True)
                 else:
-                    os.remove(os.path.join(proj, "lib", "main.dart"))
-                    del files["lib/main.dart"]
+                    if prev is None:
+                        os.remove(os.path.join(proj, "lib", "main.dart"))
+                        del files["lib/main.dart"]
+                    else:
+                        open(os.path.join(proj, "lib", "main.dart"), "w", encoding="utf-8").write(prev)
+                        files["lib/main.dart"] = prev
                     rep["entry_point"] = "synthesis_reverted"
                     rep["reverted"].append("lib/main.dart (synthesized entry point)")
                     print(f"   .. lib/main.dart: synthesis reverted ({len(e2)} errors)", flush=True)
