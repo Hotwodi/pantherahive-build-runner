@@ -272,6 +272,8 @@ def digest_file(path, content):
            re.match(r"^(class|abstract class|enum|mixin|extension|typedef)\s", s) or \
            re.match(r"^(const|factory)\b", s) or \
            re.match(r"^[A-Z]\w*\s*\(.*(?:this\.|required)", s) or \
+           re.search(r"\bget\s+\w+\s*=>", s) or \
+           re.match(r"^(static\s+)?[\w<>?,\s\*]+\s+get\s+\w+", s) or \
            (re.match(r"^(static\s+)?(async\s+)?(Future|Stream|void|int|String|bool|double|num|List|Map|Set|[A-Z][\w]*)[\w<>?,\s\*]*\s+\w+\s*\(", s)
             and not s.startswith("return ")):
             keep.append(s)
@@ -1093,7 +1095,17 @@ def main():
             else "generated" if mains else "missing")
         if rep["entry_point"] in ("missing", "scaffold_template") and calls < args.max_calls:
             csumm = "\n".join(f"{p}: {s}" for p, s in cj.items())[:1800] if args.contracts else ""
-            digests = "\n".join(digest_file(f, c) for f, c in files.items())[:1600]
+            # The files main.dart wires are few and small — give the model
+            # their real sources (constructors, getters, async factories)
+            # rather than lossy digests. Smallest-first so the core fits.
+            srcs, budget = [], 9000
+            for f, c in sorted(files.items(), key=lambda kv: len(kv[1])):
+                if f == "lib/main.dart" or not f.endswith(".dart"):
+                    continue
+                if len(srcs) < 3 or len(c) <= budget:
+                    srcs.append(f"FILE {f}:\n{c}")
+                    budget -= len(c)
+            digests = "\n\n".join(srcs)
             # The scaffold widget test (or any sibling test) may already pump a
             # root widget by name — a synthesized main that names its root
             # anything else, or gives it required args, fails analyze on the
@@ -1110,7 +1122,7 @@ def main():
                              f"or async initState) so that no-arg const construction stays valid.")
             prompt = (f"Write ONLY lib/main.dart for the Flutter project '{pkg}' — the manifest "
                       f"omitted the entry point.\n\nFILE CONTRACTS:\n{csumm}\n\n"
-                      f"SIBLING DECLARATIONS:\n{digests}\n\n"
+                      f"SIBLING SOURCES (exact signatures — do not invent others):\n{digests}\n\n"
                       f"RULES: void main() must construct the root widget and every service it "
                       f"needs using ONLY the declared signatures — await async factories/services "
                       f"inside main() before runApp (add WidgetsFlutterBinding.ensureInitialized() "
