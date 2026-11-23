@@ -92,10 +92,16 @@ def analyze(fl, proj):
     if not errs and rc != 0:
         # Tool CRASH produced no parseable diagnostics (e.g. malformed pubspec
         # kills FlutterManifest.createFromString) — silence must never read as
-        # 'clean': a nonzero exit with zero diagnostics is an error, always.
-        head = " | ".join(l.strip() for l in out.splitlines() if l.strip())[:280]
-        errs.append({"file": "pubspec.yaml", "line": 1, "code": "tool_crashed",
-                     "msg": head or f"flutter analyze exited rc={rc}"})
+        # 'clean'. But `flutter analyze` also exits 1 when only warnings/infos
+        # exist: parsed diagnostic lines (warns>0) prove the tool RAN — a crash
+        # leaves zero output or a stack signature. Measured: the old rule
+        # reported a phantom pubspec.yaml error on every warning-bearing clean
+        # project and blocked builds on converged artifacts.
+        crash_sig = re.search(r"Unhandled exception|createFromString|Dart analysis|stack trace|_TypeError|NoSuchMethod|RangeError|Failed to", out)
+        if warns == 0 or crash_sig:
+            head = " | ".join(l.strip() for l in out.splitlines() if l.strip())[:280]
+            errs.append({"file": "pubspec.yaml", "line": 1, "code": "tool_crashed",
+                         "msg": head or f"flutter analyze exited rc={rc}"})
     return errs, warns
 
 
@@ -621,12 +627,23 @@ def main():
             const_errs = [e for e in cur if e["code"] == "const_with_non_const"]
             if const_errs and os.path.isfile(os.path.join(proj, target)):
                 lines = files.get(target, "").splitlines(keepends=True)
-                hit = False
                 orig = "".join(lines)
+                hit = False
                 for e in const_errs:
                     i = e["line"] - 1
                     if 0 <= i < len(lines) and "const " in lines[i]:
                         lines[i] = re.sub(r"\bconst\s+(?=[A-Z]\w*\s*\()", "", lines[i], count=1)
+                        hit = True
+                if not hit and "const " in orig:
+                    # Diagnostic line drifted (scaffold templates vary across
+                    # Flutter versions — measured: widget_test const-strip
+                    # whiffed and the file fell through to reverting model
+                    # repairs). `const` removal is always semantics-safe —
+                    # a non-const call of a const ctor is legal — so a
+                    # content-wide strip is sound; the analyzer gate decides.
+                    newc = re.sub(r"\bconst\s+(?=[A-Z]\w*\s*\()", "", orig)
+                    if newc != orig:
+                        lines = newc.splitlines(keepends=True)
                         hit = True
                 if hit:
                     newc = "".join(lines)
