@@ -159,6 +159,9 @@ def process_run(args, key, token, c):
             "model_calls": r["model_calls"], "passes": r["passes"],
             "repaired": r["repaired"], "reverted": r["reverted"],
             "repair_completed": True,
+            # Diagnostics captured when a synthesized entry point was
+            # reverted — explains WHY the run is not delivery-ready.
+            "entry_point_errors": r.get("entry_point_errors"),
         }
         files = {}
         for root, _, fns in os.walk(rep_dir):
