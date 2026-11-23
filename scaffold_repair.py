@@ -338,6 +338,7 @@ def main():
     # CALLEE gap (grow the member). Absent registry → old heuristic path.
     cparams = {}
     cmembers = {}  # class -> declared method/member names (registry)
+    cj = {}
     if args.contracts:
         try:
             cj = json.load(open(args.contracts, encoding="utf-8"))
@@ -1076,7 +1077,11 @@ def main():
         # generated 9 files and no lib/main.dart; its 'build' was vacuous).
         # Synthesize a real entry point via the bounded repair channel, then
         # flag scaffold-template mains so a vacuous compile can never read
-        # as a delivered application.
+        # as a delivered application. `files` only exists if a repair pass
+        # ran — a clean-on-arrival artifact skips the loop, so reload the
+        # authoritative post-repair state from disk.
+        files = {f: open(os.path.join(proj, f), encoding="utf-8").read()
+                 for f in dart_files(proj) if os.path.isfile(os.path.join(proj, f))}
         mains = [c for p, c in files.items() if p.endswith(".dart") and re.search(r"void\s+main\s*\(", c)]
         # A reported artifact can itself contain the flutter-create counter
         # template (an earlier workdir walk reports every file, main.dart
