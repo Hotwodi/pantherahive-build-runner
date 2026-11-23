@@ -1116,15 +1116,30 @@ def main():
                       f"constructor is const in the sibling source.{root_rule} imports use "
                       f"'package:{pkg}/<path under lib/>'. Output the complete file in one fenced "
                       f"dart block. No preamble.")
-            s, r = req("POST", "/api/make/model/run",
-                       {"prompt": prompt, "model": args.model, "maxTokens": 4096}, token=token)
-            calls += 1
-            text = r.get("text", "") if s == 200 else ""
-            mm = re.search(r"```[\w+-]*\n([\s\S]*?)\n?```", text)
-            if mm and re.search(r"void\s+main\s*\(", mm.group(1)):
+            # One initial attempt + one diagnostics-feedback retry. Synthesis
+            # failures are constraint-following errors (required ctor args,
+            # static-vs-instance access, the test's pinned root signature) —
+            # the analyzer output names each violation, so a single retry with
+            # the diagnostics attached rescues most misses without growing the
+            # call budget. Still bounded by args.max_calls.
+            prev = files.get("lib/main.dart")
+            feedback = ""
+            cand_errors = None
+            unparseable = 0
+            for _attempt in range(2):
+                if _attempt and calls >= args.max_calls:
+                    break
+                s, r = req("POST", "/api/make/model/run",
+                           {"prompt": prompt + feedback, "model": args.model,
+                            "maxTokens": 4096}, token=token)
+                calls += 1
+                text = r.get("text", "") if s == 200 else ""
+                mm = re.search(r"```[\w+-]*\n([\s\S]*?)\n?```", text)
+                if not (mm and re.search(r"void\s+main\s*\(", mm.group(1))):
+                    unparseable += 1
+                    continue
                 os.makedirs(os.path.join(proj, "lib"), exist_ok=True)
                 cand = clean(mm.group(1))
-                prev = files.get("lib/main.dart")
                 open(os.path.join(proj, "lib", "main.dart"), "w", encoding="utf-8").write(cand)
                 files["lib/main.dart"] = cand
                 e2, _ = analyze(fl, proj)
@@ -1132,18 +1147,28 @@ def main():
                     rep["entry_point"] = "synthesized"
                     rep["repaired"].append("lib/main.dart (synthesized entry point)")
                     print("   .. lib/main.dart: synthesized entry point, still 0 errors", flush=True)
+                    break
+                cand_errors = e2
+                feedback = ("\n\nYOUR PREVIOUS ATTEMPT produced these analyzer errors — "
+                            "fix every one, output the corrected complete file:\n" +
+                            "\n".join(f"  {e['file']}:{e['line']}: {e['msg']} [{e['code']}]"
+                                      for e in e2[:8]))
+            if rep["entry_point"] != "synthesized" and (cand_errors or unparseable):
+                if prev is None:
+                    mp0 = os.path.join(proj, "lib", "main.dart")
+                    if os.path.isfile(mp0):
+                        os.remove(mp0)
+                    files.pop("lib/main.dart", None)
                 else:
-                    if prev is None:
-                        os.remove(os.path.join(proj, "lib", "main.dart"))
-                        del files["lib/main.dart"]
-                    else:
-                        open(os.path.join(proj, "lib", "main.dart"), "w", encoding="utf-8").write(prev)
-                        files["lib/main.dart"] = prev
-                    rep["entry_point"] = "synthesis_reverted"
-                    rep["entry_point_errors"] = [
-                        f"{e['file']}:{e['line']}: {e['msg']}" for e in e2[:6]]
-                    rep["reverted"].append("lib/main.dart (synthesized entry point)")
-                    print(f"   .. lib/main.dart: synthesis reverted ({len(e2)} errors)", flush=True)
+                    open(os.path.join(proj, "lib", "main.dart"), "w", encoding="utf-8").write(prev)
+                    files["lib/main.dart"] = prev
+                rep["entry_point"] = "synthesis_reverted"
+                rep["entry_point_errors"] = (
+                    [f"{e['file']}:{e['line']}: {e['msg']}" for e in cand_errors[:6]]
+                    if cand_errors else ["model returned no parseable fenced main.dart"])
+                rep["reverted"].append("lib/main.dart (synthesized entry point)")
+                print(f"   .. lib/main.dart: synthesis reverted "
+                      f"({len(cand_errors) if cand_errors else 'unparseable'} errors)", flush=True)
         rep["model_calls"] = calls  # synthesis consumed calls after the FINAL snapshot
         try:
             import yaml as _y
