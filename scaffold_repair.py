@@ -1126,8 +1126,11 @@ def main():
                         open(os.path.join(proj, "lib", "main.dart"), "w", encoding="utf-8").write(prev)
                         files["lib/main.dart"] = prev
                     rep["entry_point"] = "synthesis_reverted"
+                    rep["entry_point_errors"] = [
+                        f"{e['file']}:{e['line']}: {e['msg']}" for e in e2[:6]]
                     rep["reverted"].append("lib/main.dart (synthesized entry point)")
                     print(f"   .. lib/main.dart: synthesis reverted ({len(e2)} errors)", flush=True)
+        rep["model_calls"] = calls  # synthesis consumed calls after the FINAL snapshot
         try:
             import yaml as _y
             pkg2 = _y.safe_load(open(os.path.join(proj, "pubspec.yaml"), encoding="utf-8").read()).get("name", "app")
