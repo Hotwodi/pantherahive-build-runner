@@ -635,6 +635,43 @@ def main():
                     else:
                         open(os.path.join(proj, target), "w", encoding="utf-8").write(orig)
                         files[target] = orig
+            # Missing void main() wrapper: generated test files sometimes emit
+            # bare top-level setUp/group/test calls — a parse-error cascade
+            # (measured: 6 errors in one adherence_test.dart). Wrapping the
+            # post-import body in void main() converts parse errors into
+            # actionable SEMANTIC errors — strictly better even at equal
+            # count, so the keep-gate is no-parse-errors + count<=, not <.
+            parse_codes = ("missing_identifier", "expected_token", "missing_function_body",
+                           "expected_executable", "expected_string_literal")
+            parse_errs = [e for e in cur if e["code"] in parse_codes]
+            src_t = files.get(target, "")
+            if (parse_errs and target.endswith(".dart") and "main(" not in src_t
+                    and re.search(r"^\s*(setUp|setUpAll|tearDown|tearDownAll|group|test|testWidgets)\s*\(", src_t, re.M)):
+                lines = src_t.splitlines(keepends=True)
+                body_start = None
+                for i, l in enumerate(lines):
+                    s = l.strip()
+                    if not s or s.startswith("//"):
+                        continue
+                    if re.match(r"^(import|export|part\s|library)\b", s):
+                        continue
+                    body_start = i
+                    break
+                if body_start is not None:
+                    orig4 = src_t
+                    newc = "".join(lines[:body_start]) + "void main() {\n" + "".join(lines[body_start:]).rstrip() + "\n}\n"
+                    open(os.path.join(proj, target), "w", encoding="utf-8").write(newc)
+                    files[target] = newc
+                    e2, _ = analyze(fl, proj)
+                    parse_left = [e for e in e2 if e["file"] == target and e["code"] in parse_codes]
+                    if not parse_left and len(e2) <= len(errs):
+                        rep["repaired"].append(target + " (main-wrap)")
+                        print(f"   .. {target}: main-wrap -> total {len(errs)}->{len(e2)}", flush=True)
+                        errs = e2; mech_fixed = True
+                        rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+                    else:
+                        open(os.path.join(proj, target), "w", encoding="utf-8").write(orig4)
+                        files[target] = orig4
             # Contract-arbitrated caller repair: the registry never declared
             # this param on the callee → the CALLER violated the contract.
             # Strip the offending named argument — deterministic, no model
