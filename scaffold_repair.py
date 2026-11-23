@@ -270,6 +270,8 @@ def digest_file(path, content):
         s = l.strip()
         if s.startswith(("import ", "from ")) or \
            re.match(r"^(class|abstract class|enum|mixin|extension|typedef)\s", s) or \
+           re.match(r"^(const|factory)\b", s) or \
+           re.match(r"^[A-Z]\w*\s*\(.*(?:this\.|required)", s) or \
            (re.match(r"^(static\s+)?(async\s+)?(Future|Stream|void|int|String|bool|double|num|List|Map|Set|[A-Z][\w]*)[\w<>?,\s\*]*\s+\w+\s*\(", s)
             and not s.startswith("return ")):
             keep.append(s)
