@@ -660,6 +660,44 @@ def check_project(node, npm, proj, phantoms=None):
                              "msg": f"'{ident}.{m_use.group(1)}' used but '{ident}' is never "
                                     f"required in this file — add require('{pkg}')"})
 
+        # Destructured-member bare globals — ORM idents used with no require
+        # at all: `extends Model`, `DataTypes.INTEGER`, `Op.and`. Usage isn't
+        # `ident.member(` (class extension / attribute access), and the fix
+        # is `const { X } = require('pkg')`, not a whole-module binding.
+        # Measured: delivered model file began `class X extends Model {`
+        # with zero requires — crashed `Model is not defined` at load.
+        MEMBER_PKGS = {
+            "DataTypes": ("sequelize", r"(?<![.\w$])DataTypes\.[A-Za-z_$][\w$]*"),
+            "Op": ("sequelize", r"(?<![.\w$])Op\.[A-Za-z_$][\w$]*"),
+        }
+        for ident, (pkg, use_re) in MEMBER_PKGS.items():
+            if ident in bound:
+                continue
+            m_use = re.search(use_re, src)
+            if m_use:
+                errs.append({"file": rel, "line": src[:m_use.start()].count("\n") + 1,
+                             "code": "missing_import", "ident": ident, "pkg": pkg,
+                             "destructure": True,
+                             "msg": f"'{ident}' used but never required — "
+                                    f"add const {{ {ident} }} = require('{pkg}')"})
+        # `extends Model` — Sequelize vs objection decided by context:
+        # DataTypes/sequelize refs or a sequelize dep -> sequelize; knex/
+        # objection dep -> objection; bare `extends Model` defaults sequelize.
+        if "Model" not in bound:
+            m_use = re.search(r"extends\s+Model\b|(?<![.\w$])Model\.(?:init|findAll|"
+                              r"findOne|findByPk|create|belongsTo|hasMany|hasOne|"
+                              r"belongsToMany)\s*\(", src)
+            if m_use:
+                dep_names = declared_deps(mani) if mani_state == "ok" else set()
+                pkg = ("objection" if ({"objection", "knex"} & dep_names and "sequelize" not in dep_names
+                                       and not re.search(r"DataTypes|sequelize", src))
+                       else "sequelize")
+                errs.append({"file": rel, "line": src[:m_use.start()].count("\n") + 1,
+                             "code": "missing_import", "ident": "Model", "pkg": pkg,
+                             "destructure": True,
+                             "msg": f"'Model' extended/used but never required — "
+                                    f"add const {{ Model }} = require('{pkg}')"})
+
     # Data files — YAML/JSON assets loaded at runtime must parse. The M5.4r3
     # artifact shipped openapi.yaml with a duplicated `get:` mapping key:
     # js-yaml threw at require-time (crash invisible to every JS check).
@@ -857,7 +895,8 @@ def mechanical_fixes(proj, errs, ctx):
     for e in [e for e in errs if e["code"] == "missing_import" and e.get("pkg")]:
         rel, ident, pkg = e["file"], e["ident"], e["pkg"]
         c = read(proj, rel)
-        req_line = f'const {ident} = require("{pkg}");'
+        req_line = (f'const {{ {ident} }} = require("{pkg}");' if e.get("destructure")
+                    else f'const {ident} = require("{pkg}");')
         if req_line in c:
             continue
         lines = c.split("\n")
