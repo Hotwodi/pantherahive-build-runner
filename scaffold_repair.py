@@ -43,8 +43,26 @@ def req(method, path, body=None, token=None):
 
 
 def sh(cmd, cwd, timeout=600):
+    # Orphan-proof timeout: shell=True spawns cmd.exe whose children (npm etc.)
+    # outlive a direct kill and hold our output pipes open, hanging
+    # communicate() forever. Kill the whole tree via taskkill on timeout.
+    if sys.platform == "win32":
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, shell=True,
+                             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            subprocess.run(f'taskkill /F /T /PID {p.pid}', capture_output=True,
+                           shell=True)
+            try:
+                out, err = p.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                out, err = "", ""
+            return 124, (out or "") + (err or "") + f"\n[timeout {timeout}s — tree killed]"
+        return p.returncode, (out or "") + (err or "")
     r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
-                       timeout=timeout, shell=sys.platform == "win32")
+                       timeout=timeout, shell=False)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 
 
@@ -290,6 +308,196 @@ def clean(raw):
     return t.strip()
 
 
+def pub_cache_dir():
+    """Pub's package cache — honors PUB_CACHE, falls back per-platform."""
+    env = os.environ.get("PUB_CACHE")
+    if env:
+        return os.path.join(env, "hosted", "pub.dev") if not env.endswith("pub.dev") else env
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("LOCALAPPDATA", ""), "Pub", "Cache", "hosted", "pub.dev")
+    return os.path.expanduser("~/.pub-cache/hosted/pub.dev")
+
+
+def resolved_versions(proj):
+    """{package: version} from pubspec.lock — the ACTUAL resolved API surface."""
+    lock = os.path.join(proj, "pubspec.lock")
+    vers = {}
+    if not os.path.isfile(lock):
+        return vers
+    cur = None
+    for l in open(lock, encoding="utf-8", errors="replace"):
+        m = re.match(r"^  (\S+):\s*$", l)
+        if m:
+            cur = m.group(1)
+            continue
+        v = re.match(r'^\s+version:\s*"([^"]+)"', l)
+        if v and cur:
+            vers[cur] = v.group(1)
+            cur = None
+    return vers
+
+
+_SIG = re.compile(
+    r"^\s*(static\s+)?(const\s+|factory\s+|Future|Stream|void|int|double|num|bool|String|List|Map|Set|[A-Z]\w*|get\b)"
+)
+
+
+def pkg_api_hint(pkg_name, type_name, vers):
+    """Extract the real declaration of `type_name` (or a top-level function)
+    from the RESOLVED package in .pub-cache — the model must repair against the
+    installed API, not its memory of another version. Returns ~60 signature
+    lines or None."""
+    ver = vers.get(pkg_name)
+    if not ver:
+        return None
+    root = os.path.join(pub_cache_dir(), f"{pkg_name}-{ver}", "lib")
+    if not os.path.isdir(root):
+        return None
+    needle = re.compile(r"(?:class|enum|mixin|extension|abstract\s+class|abstract\s+final\s+class)\s+" + re.escape(type_name) + r"\b")
+    top_fn = re.compile(r"^\s*(?:static\s+)?[\w<>?,\s\*]+\s+" + re.escape(type_name) + r"\s*\(")
+    hit_file, hit_line = None, None
+    for dirpath, _d, fs in os.walk(root):
+        for f in fs:
+            if not f.endswith(".dart"):
+                continue
+            fp = os.path.join(dirpath, f)
+            try:
+                lines = open(fp, encoding="utf-8", errors="replace").read().splitlines()
+            except OSError:
+                continue
+            for i, l in enumerate(lines):
+                if needle.search(l) or top_fn.search(l):
+                    hit_file, hit_line = fp, i
+                    break
+            if hit_file:
+                break
+        if hit_file:
+            break
+    if not hit_file:
+        return None
+    lines = open(hit_file, encoding="utf-8", errors="replace").read().splitlines()
+    out, depth, started = [], 0, False
+    for l in lines[hit_line:hit_line + 200]:
+        out.append(l.rstrip())
+        depth += l.count("{") - l.count("}")
+        if "{" in l:
+            started = True
+        if started and depth <= 0:
+            break
+        if len(out) >= 60:
+            out.append("    // … (truncated)")
+            break
+    return f"package:{pkg_name} {ver} — {os.path.relpath(hit_file, root).replace(os.sep, '/')}:\n" + "\n".join(out)
+
+
+def api_hints_for(errs, files, vers):
+    """For each error file, gather the RESOLVED-API blocks of package types its
+    diagnostics touch (API-version drift — measured: FilePicker.platform vs v11
+    statics, sqlite3.openDatabase sqflite-API confusion)."""
+    hints, seen = [], set()
+    for e in errs:
+        src = files.get(e["file"], "")
+        pkgs = re.findall(r"import\s+'package:(\w+)/", src)
+        tname = None
+        tm = re.search(r"for the type '(\w+)'", e["msg"]) or \
+             re.search(r"(?:class|name|function|method|getter|setter|constructor) '(\w+)'", e["msg"]) or \
+             re.search(r"The (?:method|getter|function) '(\w+)'", e["msg"])
+        if tm:
+            tname = tm.group(1)
+        for pk in pkgs:
+            if pk not in vers:
+                continue
+            # member diagnostics: resolve the receiver TYPE inside the pkg;
+            # bare 'undefined function X' on a prefixed call: resolve X itself
+            for probe in ({tname, *[m for m in re.findall(r"\'(\w+)\'", e["msg"]) if m != tname]} - {None}):
+                key = (pk, probe)
+                if key in seen:
+                    continue
+                h = pkg_api_hint(pk, probe, vers)
+                if h:
+                    hints.append(h)
+                    seen.add(key)
+                    break
+    return "\n\n".join(hints[:4])[:6000]
+
+
+_PUBDEV_CACHE = {}
+
+def pubdev_exists(name):
+    """Does this package exist on pub.dev? The hard rule for dep coherence:
+    NO dependency may be introduced or kept unless its existence is verified —
+    invented packages are the ReportRelay failure class (email_delivery,
+    report_def, report_def_editor were generated as deps AND as local files)."""
+    if name in _PUBDEV_CACHE:
+        return _PUBDEV_CACHE[name]
+    for attempt in range(2):
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(
+                f"https://pub.dev/api/packages/{name}",
+                headers={"User-Agent": "Mozilla/5.0"}), timeout=20)
+            _PUBDEV_CACHE[name] = (r.status == 200)
+            break
+        except urllib.error.HTTPError as e:
+            _PUBDEV_CACHE[name] = (e.code != 404)
+            break
+        except Exception:
+            if attempt == 1:
+                _PUBDEV_CACHE[name] = True  # 2x network fail — don't condemn
+            else:
+                time.sleep(1)
+    return _PUBDEV_CACHE[name]
+
+
+def phantom_deps(proj):
+    """Declared pubspec dependencies that do NOT exist on pub.dev.
+    sdk:-sourced entries (flutter, flutter_test) are skipped — no pub.dev page."""
+    psp = os.path.join(proj, "pubspec.yaml")
+    if not os.path.isfile(psp):
+        return []
+    txt = open(psp, encoding="utf-8", errors="replace").read()
+    phantoms = []
+    lines = txt.splitlines()
+    in_deps = False
+    i = 0
+    while i < len(lines):
+        l = lines[i]
+        i += 1
+        if re.match(r"^(dev_)?dependencies:\s*$", l):
+            in_deps = True
+            continue
+        if in_deps and re.match(r"^\S", l):
+            in_deps = False
+            continue
+        if not in_deps:
+            continue
+        m = re.match(r"^(\s+)(\w+):\s*(.*)$", l)
+        if not m:
+            continue
+        indent, name, val = len(m.group(1)), m.group(2), m.group(3).strip()
+        if not val:
+            # map-style dep (`name:` then subkeys) — sdk-sourced iff its OWN
+            # continuation lines carry `sdk:`; a single-line value dep is hosted
+            j = i
+            sdk_sourced = False
+            while j < len(lines):
+                nl = lines[j]
+                if not nl.strip():
+                    j += 1
+                    continue
+                ni = len(nl) - len(nl.lstrip())
+                if ni <= indent:
+                    break
+                if re.match(r"^\s*sdk:", nl):
+                    sdk_sourced = True
+                    break
+                j += 1
+            if sdk_sourced:
+                continue
+        if not pubdev_exists(name):
+            phantoms.append(name)
+    return phantoms
+
+
 def dart_files(proj):
     out = []
     for root, _d, fs in os.walk(proj):
@@ -387,6 +595,12 @@ def main():
             by_file.setdefault(e["file"], []).append(e)
         files = {f: open(os.path.join(proj, f), encoding="utf-8").read()
                  for f in dart_files(proj) if os.path.isfile(os.path.join(proj, f))}
+        # Dep coherence (hard rule): declared deps that don't exist on pub.dev
+        # are phantoms — never `pub add` them; strip them and route their
+        # package: imports to local files/reimplementation instead.
+        phantoms = phantom_deps(proj)
+        if phantoms:
+            print(f"   .. phantom deps detected (not on pub.dev): {phantoms}", flush=True)
 
         # Map errors to OWNING files: a caller's 'undefined X on type T' is
         # often the callee's job — find the file declaring 'class T' (or X)
@@ -494,9 +708,22 @@ def main():
                     derived.setdefault("pubspec.yaml", []).append(
                         f"dev import '{pkn}' undeclared — declare it under dev_dependencies" +
                         (" (sdk: flutter)" if pkn in SDK_DEV_DEPS else ""))
-                elif pkn not in ("flutter", pkg):
+                elif pkn in phantoms:
+                    # Invented package — pub add can't fix this. The per-file
+                    # phantom block rewrites the import to a local file or
+                    # strips it; the file then reimplements the types it used.
+                    derived.setdefault(e["file"], []).append(
+                        f"'package:{pkn}' does NOT exist on pub.dev — it was invented. Remove the "
+                        f"import and implement the referenced types locally (or import the "
+                        f"project's own file if one provides them)")
+                elif pkn not in ("flutter", pkg) and pubdev_exists(pkn):
                     derived.setdefault("pubspec.yaml", []).append(
                         f"dependency '{pkn}' is imported but not declared — add it to dependencies with a real pub.dev version")
+                elif pkn not in ("flutter", pkg):
+                    # undeclared AND nonexistent — same local-reimplementation path
+                    derived.setdefault(e["file"], []).append(
+                        f"'package:{pkn}' does NOT exist on pub.dev — it was invented. Remove the "
+                        f"import and implement the referenced types locally")
         targets = sorted(set(by_file) | set(derived),
                          key=lambda f: (tier(f), -(len(by_file.get(f, [])) + len(derived.get(f, [])))))
         missing_pkgs = sorted(set(re.findall(r"dependency '(\w+)'", "\n".join(d for dl in derived.values() for d in dl))))
@@ -836,6 +1063,50 @@ def main():
                     else:
                         open(os.path.join(proj, target), "w", encoding="utf-8").write(orig3)
                         files[target] = orig3
+            # Phantom-package coherence (deterministic, before any model call):
+            # deps that don't exist on pub.dev are removed from pubspec, and
+            # their `package:X/rel.dart` imports are rewritten to the project's
+            # own `package:<pkg>/rel.dart` when a matching local file exists —
+            # the generator often emits BOTH a phantom dep AND a local file
+            # with the same basename (ReportRelay: email_delivery, report_def).
+            # Self-imports and imports with no local shadow are stripped;
+            # the resulting undefined-type errors surface for normal repair.
+            if phantoms and not mech_fixed and os.path.isfile(os.path.join(proj, target)):
+                src_p = files.get(target, "")
+                orig_p = src_p
+                if target == "pubspec.yaml":
+                    lines_p = src_p.splitlines(keepends=True)
+                    lines_p = [l for l in lines_p
+                               if not any(re.match(r"^\s*" + re.escape(ph) + r"\s*:", l) for ph in phantoms)]
+                    newc = "".join(lines_p)
+                elif target.endswith(".dart"):
+                    def _fix_phantom_imp(m2):
+                        ph, rel = m2.group(1), m2.group(2)
+                        local_rel = "lib/" + rel
+                        if local_rel in files and target != local_rel:
+                            return f"import 'package:{pkg}/{rel}';"
+                        return ""
+                    newc = re.sub(
+                        r"import\s+'package:(\w+)/([^']+)'\s*;",
+                        lambda m2: _fix_phantom_imp(m2) if m2.group(1) in phantoms else m2.group(0),
+                        src_p)
+                else:
+                    newc = src_p
+                if newc != orig_p:
+                    open(os.path.join(proj, target), "w", encoding="utf-8").write(newc)
+                    files[target] = newc
+                    e2, _ = analyze(fl, proj)
+                    if len(e2) < len(errs):
+                        rep["repaired"].append(target + " (phantom-dep-strip)")
+                        print(f"   .. {target}: phantom-dep-strip -> total {len(errs)}->{len(e2)}", flush=True)
+                        errs = e2; mech_fixed = True
+                        rep["passes"].append({"pass": p, "file": target, "errors_after": len(errs)})
+                    else:
+                        # Phantom strip is required regardless — an invented dep
+                        # can NEVER resolve; keeping it blocks analysis forever.
+                        # Hold the change but don't count it as a revert either.
+                        rep["repaired"].append(target + " (phantom-dep-strip, held)")
+                        print(f"   .. {target}: phantom strip held (no immediate gain; required)", flush=True)
             if mech_fixed:
                 continue
             # missing_required_argument: when the required param's TYPE is
@@ -894,15 +1165,49 @@ def main():
                         if cn and cn not in ("flutter", pkg, "any", "the"):
                             culprits.append(cn)
                 if culprits:
-                    rc, _o = sh(f'"{fl}" pub add ' + " ".join(sorted(set(culprits))), proj, 600)
-                    e2, _ = analyze(fl, proj)
-                    if len(e2) < len(errs):
-                        rep["repaired"].append("pubspec.yaml (resolution: " + ", ".join(sorted(set(culprits))) + ")")
-                        print(f"   .. pubspec.yaml: resolution fix {sorted(set(culprits))} -> total {len(errs)}->{len(e2)}", flush=True)
-                        errs = e2
-                        rep["passes"].append({"pass": p, "file": "pubspec.yaml", "errors_after": len(errs)})
-                        continue
-                    print(f"   .. pubspec.yaml: resolution fix did not improve — falling back", flush=True)
+                    # Dep coherence: pub add ONLY verified packages — an
+                    # invented culprit goes through the phantom strip instead.
+                    real_culprits = [c for c in set(culprits) if pubdev_exists(c)]
+                    phantom_culprits = sorted(set(culprits) - set(real_culprits))
+                    if phantom_culprits:
+                        phantoms = sorted(set(phantoms) | set(phantom_culprits))
+                        print(f"   .. pubspec.yaml: culprits not on pub.dev — {phantom_culprits} (phantom path)", flush=True)
+                    if real_culprits:
+                        # SDK-incompat cascades: a `pub add` on one package
+                        # re-solves the WHOLE graph — if a sibling dep also
+                        # violates the SDK floor, the single add fails (rc!=0,
+                        # previously unchecked). Iterate: add each failure's
+                        # named blockers to the add-set until resolution
+                        # succeeds or the set stops growing.
+                        attempted = set(real_culprits)
+                        for _round in range(4):
+                            rc, o = sh(f'"{fl}" pub add ' + " ".join(sorted(attempted)), proj, 600)
+                            if rc == 0:
+                                break
+                            # harvest the NEW failure's blocker names
+                            for b in re.findall(r"(\w+) [>=^<]*[\d.]+\s+\S*\s*requires SDK|depends on (\w+)", o):
+                                bn = b[0] or b[1]
+                                if bn and bn not in ("flutter", pkg) and pubdev_exists(bn):
+                                    attempted.add(bn)
+                        e2, _ = analyze(fl, proj)
+                        # Resolution-error gate is pub-get success, not error
+                        # count — a fixed resolution UNMASKS the real error
+                        # count (measured: 1 phantom error -> 29 real ones).
+                        # Rising counts here are progress, not regression.
+                        rc_get, _ = sh(f'"{fl}" pub get', proj, 600)
+                        if rc_get == 0 and any(e["code"] == "pub_resolution_failed" for e in errs):
+                            rep["repaired"].append("pubspec.yaml (resolution: " + ", ".join(sorted(attempted)) + ")")
+                            print(f"   .. pubspec.yaml: resolution FIXED {sorted(attempted)} -> {len(e2)} real errors now visible", flush=True)
+                            errs = e2
+                            rep["passes"].append({"pass": p, "file": "pubspec.yaml", "errors_after": len(errs)})
+                            continue
+                        if len(e2) < len(errs):
+                            rep["repaired"].append("pubspec.yaml (resolution: " + ", ".join(sorted(attempted)) + ")")
+                            print(f"   .. pubspec.yaml: resolution fix {sorted(attempted)} -> total {len(errs)}->{len(e2)}", flush=True)
+                            errs = e2
+                            rep["passes"].append({"pass": p, "file": "pubspec.yaml", "errors_after": len(errs)})
+                            continue
+                        print(f"   .. pubspec.yaml: resolution fix did not improve — falling back", flush=True)
             if target == "pubspec.yaml" and (missing_pkgs or sdk_dev or pub_dev):
                 # sdk: dev deps (flutter_test) can't be pub-added — inject the
                 # YAML block; pub.dev dev deps (test) resolve via pub add --dev.
@@ -964,12 +1269,18 @@ def main():
                 rules += ("For type-mismatch errors, the RECEIVING declared type is authoritative — convert the "
                           "assigned/passed VALUE to match it (e.g. assign a path string, .toString(), a conversion); "
                           "do NOT change the declared field or parameter type to match the value. ")
+            api_block = api_hints_for(cur, files, resolved_versions(proj))
+            if api_block:
+                rules += ("RESOLVED PACKAGE APIs BELOW ARE AUTHORITATIVE — they are the actually-installed "
+                          "versions from .pub-cache. Match THESE signatures exactly; do NOT call members "
+                          "absent from them (they belonged to another version). ")
             prompt = (f"You are repairing one file in a Flutter project that fails `flutter analyze`.\n\n"
                       f"FILE: {target}\n"
                       f"DIAGNOSTICS IN THIS FILE:\n{diags}\n\n"
                       f"CURRENT CONTENT:\n{content}\n\n"
                       f"SIBLING DECLARATIONS (match these signatures; import rather than re-declare):\n{digests}\n\n"
-                      f"RULES: {rules}")
+                      + (f"RESOLVED PACKAGE APIs (extracted from the installed versions — match exactly):\n{api_block}\n\n" if api_block else "")
+                      + f"RULES: {rules}")
             s, r = req("POST", "/api/make/model/run",
                        {"prompt": prompt, "model": args.model, "maxTokens": 4096}, token=token)
             calls += 1

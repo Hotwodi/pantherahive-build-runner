@@ -1,4 +1,4 @@
-import argparse, glob, hashlib, json, os, subprocess, sys, time
+import argparse, glob, hashlib, json, os, shutil, subprocess, sys, time
 try: sys.stdout.reconfigure(encoding="utf-8", errors="replace"); sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception: pass
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -6,6 +6,27 @@ from scaffold_repair import req, which  # reuse API + toolchain helpers
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+AGENT_VERSION = "agent-1.1"
+
+
+def script_sha256(fn):
+    fp = os.path.join(HERE, fn)
+    try:
+        return hashlib.sha256(open(fp, "rb").read()).hexdigest()[:12]
+    except Exception:
+        return None
+
+
+def validator_stamp(evidence):
+    """Which validator actually ran — recorded inside stages.validation so a
+    local-agent report and a GHA-agent report can't silently claim the same
+    check coverage on different code."""
+    stamp = {"agent_version": AGENT_VERSION,
+             "scripts": {fn: script_sha256(fn) for fn in
+                         ("scaffold_build_agent.py", "scaffold_repair.py",
+                          "scaffold_node_check.py")}}
+    evidence.setdefault("validation", {})["validator"] = stamp
+    return evidence
 
 def sha256_files(files):
     h = hashlib.sha256()
@@ -173,10 +194,86 @@ def process_run(args, key, token, c):
                 try: files[rel] = open(full, encoding="utf-8").read()
                 except Exception: pass
     else:
-        print(f"framework {framework}: no toolchain lane yet — reporting unverified")
-        evidence["validation"] = {"note": "no toolchain lane for this framework"}
+        # Node toolchain lane — gen_node-api and any node-shaped scaffold
+        # (package.json or .js/.mjs/.cjs present). node --check every file,
+        # close the import graph (missing files synthesized via model),
+        # declare undeclared deps, npm install for honest resolution evidence.
+        node_shaped = framework == "node-api" or any(
+            p.endswith((".js", ".cjs", ".mjs")) or p == "package.json" for p in files)
+        if node_shaped:
+            node, npm = shutil.which("node"), shutil.which("npm")
+            if not node or not npm:
+                print("node/npm not on PATH"); sys.exit(1)
+            evidence["dependency_resolution"]["package_json_original"] = \
+                files.get("package.json", "")[:4000]
+            rep = subprocess.run([sys.executable, os.path.join(HERE, "scaffold_node_check.py"),
+                                  "--dir", workdir, "--model", args.model,
+                                  "--max-calls", "30", "--max-passes", "4"],
+                                 capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=3600)
+            print(rep.stdout[-4000:], flush=True)
+            if rep.stderr: print(rep.stderr[-1000:], file=sys.stderr, flush=True)
+            reports = sorted(glob.glob(os.path.join(HERE, "scaffold_repair", "repair_report_node_*.json")),
+                             key=os.path.getmtime)
+            if not reports: print("no node repair report produced"); sys.exit(1)
+            r = json.load(open(reports[-1], encoding="utf-8"))
+            # Same stale-report guard as the flutter lane.
+            if os.path.abspath(r.get("source", "")) != os.path.abspath(workdir):
+                print("stale node repair report:", r.get("source"), "!=", workdir); sys.exit(1)
+            rep_dir = r["workdir"]
+            inst = r.get("install") or {}
+            evidence["dependency_resolution"]["final_install"] = inst.get("final")
+            evidence["dependency_resolution"]["install_tail"] = inst.get("tail")
+            evidence["dependency_resolution"]["manifest_valid"] = r.get("manifest_valid")
+            ep = r.get("entry_point", "missing")
+            # build_passed: every check clean AND deps resolved AND a real
+            # entry point — never declared ready merely because generation ran.
+            evidence["validation"] = {
+                "analyze_errors": r["final_errors"], "analyze_warnings": 0,
+                "initial_errors": r.get("initial_errors"),
+                "entry_point": ep,
+                "install": inst,
+                "residual_error_classes": {
+                    c: sum(1 for e in r.get("final_error_list") or [] if e.get("code") == c)
+                    for c in sorted({e.get("code") for e in (r.get("final_error_list") or [])})},
+                "runtime_load": r.get("runtime_load"),
+                "runtime_load_tail": r.get("runtime_load_tail"),
+                "validation_passed": r["final_errors"] == 0,
+                # runtime_load counts only when it actually ran — 'skipped'
+                # (no install/deps) must not double-punish an install failure.
+                # For an API deliverable 'serving' is the contract: a module
+                # that loads but never listens ('load_only') is not usable.
+                "build_passed": r["final_errors"] == 0
+                                and inst.get("final") == "pass"
+                                and ep not in (None, "missing")
+                                and r.get("runtime_load") in ("serving", "skipped"),
+            }
+            evidence["repair"] = {
+                "model_calls": r["model_calls"], "passes": r["passes"],
+                "repaired": r["repaired"], "reverted": r["reverted"],
+                "mechanical": r.get("mechanical"),
+                "repair_completed": True,
+            }
+            files = {}
+            for root, _, fns in os.walk(rep_dir):
+                for fn in fns:
+                    full = os.path.join(root, fn)
+                    rel = os.path.relpath(full, rep_dir).replace("\\", "/")
+                    if rel.startswith(("node_modules/", ".git/")) or rel.endswith(".mjs_twin.mjs"):
+                        continue
+                    try: files[rel] = open(full, encoding="utf-8").read()
+                    except Exception: pass
+        else:
+            print(f"framework {framework}: no toolchain lane yet — reporting unverified")
+            evidence["validation"] = {"note": "no toolchain lane for this framework"}
 
     digest = sha256_files(files)
+    validator_stamp(evidence)
+    # The checker's own stamp (check_version + its script hash) rides beside
+    # the agent stamp when the node lane produced a report.
+    checker_stamp = (locals().get("r") or {}).get("validator") if isinstance(locals().get("r"), dict) else None
+    if checker_stamp:
+        evidence.setdefault("validation", {}).setdefault("validator", {}).update(checker_stamp)
     print(f"reporting {len(files)} files sha256={digest}", flush=True)
     s, rr = req2("POST", "/api/internal/scaffold-report",
                  {"runId": run_id, "files": files, "evidence": evidence, "sha256": digest},

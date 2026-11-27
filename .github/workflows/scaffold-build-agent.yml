@@ -6,10 +6,15 @@
 # stage='validation_pending' via /api/internal/scaffold-claim (no runId).
 # Manual mode: workflow_dispatch with a specific runId jumps the queue.
 #
-# Contract: claim → flutter pub get → bounded repair loop → dual-target
-# build → digest → /api/internal/scaffold-report. The Worker verifies the
-# digest and finalizes through the normal single-claim path — no credit
+# Contract: claim → dep resolution → bounded repair loop → toolchain
+# validation → digest → /api/internal/scaffold-report. The Worker verifies
+# the digest and finalizes through the normal single-claim path — no credit
 # movement happens on the agent endpoints.
+#
+# Lanes: flutter → flutter pub get / analyze / dual-target build
+# (scaffold_repair.py). node-api or any node-shaped scaffold → node --check,
+# import-graph closure, package.json/dep-declaration validation, npm install
+# (scaffold_node_check.py). node/npm ship preinstalled on windows-latest.
 #
 # Auth: x-internal-key service credential (secret PANTHERAHIVE_INTERNAL_KEY =
 # the worker's INTERNAL_RUN_KEY). No user passwords in CI.
