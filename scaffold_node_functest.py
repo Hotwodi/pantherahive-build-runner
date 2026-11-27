@@ -533,9 +533,16 @@ def crash_sig(tail):
     with the same fail count but different signatures = the defect moved —
     forward progress the strict count check would otherwise revert."""
     exc = ""
-    for m in re.finditer(r"((?:Type|Reference|Range|Syntax)?Error[^\n]{0,120})", tail):
+    # Exceptions too — js-yaml crashes with YAMLException (no 'Error' in the
+    # word) which otherwise yields an empty sig: every yaml-adjacent crash
+    # then hashes identically and every fix auto-reverts (measured: 8/8
+    # reverts on a delivered-artifact yaml dedup).
+    for m in re.finditer(
+            r"(?:^|\n)\s*([A-Z][A-Za-z_]*(?:Error|Exception)[^\n]{0,110})", tail):
+        # LAST match wins — the exception header prints after the stack.
+        # Line-start + capital letter keeps 'at generateError(...)' frames
+        # out (lowercase 'at', lowercase 'generate').
         exc = m.group(1).strip()[:120]
-        break
     frame = ""
     # Absolute paths first — node_modules frames (fastify\lib\pluginUtils.js)
     # are internals, not the defect site (measured: they made every distinct
@@ -547,9 +554,15 @@ def crash_sig(tail):
         frame = f"{p}:{m.group(2)}"
         break
     if not frame:
-        m = re.search(r"((?:src|test|tests|config|lib)[\\/][^:()\n]+?\.(?:js|cjs|mjs))[:(](\d+)", tail)
-        if m and "node_modules" not in m.group(1):
+        # Relative fallback — same node_modules leak but the prefix sits
+        # BEFORE the captured segment, so test the whole LINE, not group(1).
+        for m in re.finditer(
+                r"(?<![\w$])((?:src|test|tests|config|lib)[\\/][^:()\n]+?\.(?:js|cjs|mjs))[:(](\d+)", tail):
+            line = tail[tail.rfind("\n", 0, m.start()) + 1:m.end()]
+            if "node_modules" in line:
+                continue
             frame = f"{m.group(1).replace(chr(92), '/')}:{m.group(2)}"
+            break
     return (exc, frame)
 
 
@@ -612,6 +625,100 @@ def mechanical_instance_fixes(proj, files, contents, tf):
         if re.search(rf"new\s+{re.escape(ident)}\s*\(", out):
             out = re.sub(rf"new\s+{re.escape(ident)}\s*\([^)]*\)", ident, out)
     return out if out != src else None
+
+
+def mechanical_datafile_fix(proj, tf):
+    """Duplicate mapping keys in yaml crash js-yaml at load (it throws where
+    Python SafeLoader silently merges). The model keeps reordering the file
+    while preserving the collision (measured: 8/8 attempts kept both `get:`
+    siblings 28 lines apart on a delivered openapi.yaml). Deterministic fix:
+    deep-merge same-level duplicates — mapping ∪ mapping, list concat,
+    scalar last-wins (merge semantics). Returns corrected content or None —
+    only when a real duplicate existed."""
+    if not tf.endswith((".yaml", ".yml")):
+        return None
+    src = read(proj, tf)
+    try:
+        import yaml as _y
+    except ImportError:
+        return None
+
+    dup_found = []
+
+    class _Pairs(_y.SafeLoader):
+        pass
+
+    def _pairs(loader, node, deep=False):
+        merged = {}
+        for k, v in node.value:
+            key = loader.construct_object(k, deep=True)
+            # '{status}:' in key position parses as a flow MAPPING
+            # ({'status': None}), not the path template the author meant —
+            # unhashable as a dict key (measured: delivered openapi.yaml).
+            # Single-entry {k: None} dicts reconstruct to the literal '{k}'.
+            if isinstance(key, dict) and len(key) == 1 and \
+                    next(iter(key.values())) is None:
+                key = "{" + str(next(iter(key))) + "}"
+            elif not isinstance(key, (str, int, float, bool, type(None))):
+                key = json.dumps(key, sort_keys=True, default=str)
+            val = loader.construct_object(v, deep=True)
+            if key in merged:
+                # Rename, don't merge — folding duplicate siblings into one
+                # mapping fabricates semantics (measured: three distinct
+                # operations collapsed into one franken-get with a merged
+                # parameter array). 'x-{key}-{n}' is openapi-extension-legal,
+                # keeps every operation's content intact, and marks the repair.
+                dup_found.append(key)
+                n = 2
+                while f"x-{key}-{n}" in merged:
+                    n += 1
+                merged[f"x-{key}-{n}"] = val
+            else:
+                merged[key] = val
+        return merged
+
+    _Pairs.add_constructor(_y.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _pairs)
+    try:
+        doc = _y.load(src, Loader=_Pairs)
+    except Exception:
+        return None  # not a dup-key defect — leave for the model
+    if not dup_found:
+        return None
+    try:
+        out = _y.safe_dump(doc, sort_keys=False, default_flow_style=False,
+                           allow_unicode=True, width=120)
+    except Exception:
+        return None
+    return out if out.strip() != src.strip() else None
+
+
+def mechanical_secret_fix(proj, files, secret_env):
+    """jwt.verify/sign secret passed as a string literal or a wrong env name —
+    the artifact's env-config contract requires process.env.<secret_env>, and
+    it is the only secret env the harness sets (measured: delivered auth.js
+    verified with the literal "your_jwt_secret" → every authed test 401s while
+    the loop wastes calls on handler files). Rewrites arg2 to
+    `process.env.<env> || <orig>` — env wins when set, the artifact's own
+    default is preserved when not. Returns applied notes."""
+    applied = []
+    rx = re.compile(r"(jwt\.(?:verify|sign)\s*\(\s*[^,(]+,)\s*"
+                    r"(['\"][^'\"]*['\"]|process\.env\.[A-Z0-9_]+)")
+
+    def _sub(m):
+        orig = m.group(2)
+        if orig == f"process.env.{secret_env}":
+            return m.group(0)
+        return f"{m.group(1)} process.env.{secret_env} || {orig}"
+
+    for rel in files:
+        if "node_modules/" in rel or os.path.basename(rel).startswith("_"):
+            continue
+        c = read(proj, rel)
+        nc = rx.sub(_sub, c)
+        if nc != c:
+            write(proj, rel, nc)
+            applied.append(f"{rel}: jwt secret arg -> process.env.{secret_env} || <orig>")
+    return applied
 
 
 def env_diag_probe(node, proj, entry):
@@ -720,6 +827,15 @@ def main():
     # rewrite the implicated file, re-run the whole suite, accept only if the
     # failing set shrinks AND node-check stays clean AND nothing green broke.
     if not args.no_repair:
+        # jwt secret-arg defects (literal / wrong env) — deterministic, applied
+        # after the baseline so the report keeps the as-delivered measurement.
+        msec = mechanical_secret_fix(proj, files, secret_env)
+        if msec:
+            rep.setdefault("mechanical_post", []).extend(msec)
+            results, tail = probe_suite(node, proj, entry, tables, routes, secret_env, tests_env)
+            rep["tests"] = results
+            print(f"== secret-arg fix {msec} — suite now "
+                  f"{sum(1 for r in results if r['pass'])}/{len(results)}", flush=True)
         fails = [r for r in results if not r["pass"]]
         seen_sigs = {suite_sig(results, tail)}
         for _try in range(8):
@@ -730,7 +846,11 @@ def main():
             # Windows stacks use backslashes INSIDE the path — the char class
             # must not exclude [\\/] or src\services\x.js never matches and tf
             # falls back to auth.middleware.js forever (measured: stale target).
-            for m in re.finditer(r"((?:src|test|tests|config|lib)[\\/][^:()\n]+?\.(?:js|cjs|mjs))", tail):
+            # The dir name must start at a path boundary — 'test' inside the
+            # extract dir 'functest' matches mid-word and greedily swallows the
+            # real src\ frame (measured: 8/8 repairs mis-targeted openapi.yaml
+            # when the project lived under scaffold_functest\vdeliv_*).
+            for m in re.finditer(r"(?<![\w$])((?:src|test|tests|config|lib)[\\/][^:()\n]+?\.(?:js|cjs|mjs))", tail):
                 cand = m.group(1).replace("\\", "/")
                 if os.path.isfile(os.path.join(proj, cand)):
                     tf = cand; break
@@ -927,6 +1047,10 @@ def main():
             cand = mechanical_instance_fixes(proj, files, contents, tf)
             if cand is not None:
                 print(f"   .. mech fix {tf}: new-Model-instance → class dep", flush=True)
+            elif tf.endswith((".yaml", ".yml")):
+                cand = mechanical_datafile_fix(proj, tf)
+                if cand is not None:
+                    print(f"   .. mech fix {tf}: yaml dup-key deep-merge", flush=True)
             else:
                 nc = model_run(prompt, args, token)
                 calls += 1
@@ -942,6 +1066,14 @@ def main():
                     print(f"   .. repair {tf}: model output unusable", flush=True)
                     continue
             write(proj, tf, cand)
+            contents[tf] = cand
+            # Repairs can GROW the schema surface — a stub implementation gains
+            # SQL the initial harvest never saw (measured: delivered comments.js
+            # held '// your implementation here' stubs; the model implemented
+            # SELECT/INSERT on 'comments' mid-loop, then the suite 500'd on the
+            # missing table — the harness's pre-computed DDL was stale).
+            for _t, _cols in harvest_schema(proj, [tf], contents).items():
+                tables.setdefault(_t, {}).update(_cols)
             # Post-write mechanical pass — auto-declare any new dep the fix
             # legitimately introduced (knex), then evaluate.
             from scaffold_node_check import mechanical_fixes
@@ -954,6 +1086,10 @@ def main():
                 if any("package.json" in m for m in m2):
                     sh(f'"{which("npm")}" install --no-audit --no-fund --ignore-scripts --loglevel=error',
                        proj, 600)
+            # The model's write may itself carry a literal/wrong-env jwt secret.
+            msec = mechanical_secret_fix(proj, files, secret_env)
+            if msec:
+                rep["mechanical_post"] = rep.get("mechanical_post", []) + msec
             r2, tail2 = probe_suite(node, proj, entry, tables, routes, secret_env, tests_env)
             fails2 = [r for r in r2 if not r["pass"]]
             green_broke = any(r["pass"] and not
@@ -967,6 +1103,7 @@ def main():
             progressed = sig2 not in seen_sigs
             if new_errs or (len(fails2) >= len(fails) and not progressed) or green_broke:
                 write(proj, tf, content)
+                contents[tf] = content
                 rep["reverted"].append(f"functest repair {tf}")
                 print(f"   .. repair {tf}: {len(fails)}->{len(fails2)} green_broke={green_broke} new_errs={len(new_errs)} — reverted", flush=True)
                 for _e in new_errs[:3]:

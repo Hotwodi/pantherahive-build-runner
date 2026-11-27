@@ -860,6 +860,40 @@ def mechanical_fixes(proj, errs, ctx):
             write(proj, rel, nc)
             applied.append(f"{rel}: '{spec}' -> '{relp}'")
 
+    # ESM extensionless relative imports — resolve_local tolerates missing
+    # extensions (CJS semantics), but the Node ESM loader does NOT:
+    # `from './x.controller'` throws ERR_MODULE_NOT_FOUND at runtime even
+    # though './x.controller.js' exists — so the static check reports 0
+    # errors on artifacts that crash at load. Append the extension to
+    # import/export/dynamic-import specifiers (require() is CJS — untouched).
+    ESM_SPEC_RE = re.compile(
+        r"(\bfrom\s+|\bimport\s*\(\s*|\bimport\s+|\bexport\s+[^'\"]*?\bfrom\s+)"
+        r"(['\"])(\.[^'\"]+?)\2")
+    for rel in js_files(proj):
+        c = read(proj, rel)
+        if "import " not in c and " from " not in c:
+            continue
+        def _esmfix(m, rel=rel):
+            spec = m.group(3)
+            if re.search(r"\.(?:js|mjs|cjs|json|ts|jsx|tsx)$", spec):
+                return m.group(0)  # already carries an extension
+            base = os.path.normpath(
+                os.path.join(os.path.dirname(rel), spec)).replace("\\", "/")
+            if base.startswith(".."):
+                return m.group(0)
+            for ext in (".js", ".mjs", ".cjs"):
+                if os.path.isfile(os.path.join(proj, base + ext)):
+                    return f"{m.group(1)}{m.group(2)}{spec}{ext}{m.group(2)}"
+            for ext in (".js", ".mjs", ".cjs"):
+                idx = base + "/index" + ext
+                if os.path.isfile(os.path.join(proj, idx)):
+                    return f"{m.group(1)}{m.group(2)}{spec}/index{ext}{m.group(2)}"
+            return m.group(0)
+        nc = ESM_SPEC_RE.sub(_esmfix, c)
+        if nc != c:
+            write(proj, rel, nc)
+            applied.append(f"{rel}: appended extension to ESM relative import(s)")
+
     # undeclared deps -> declare "*" (npm install verifies existence).
     undecl = [e for e in errs if e["code"] == "undeclared_dependency"]
     if undecl and mani_state == "ok":
