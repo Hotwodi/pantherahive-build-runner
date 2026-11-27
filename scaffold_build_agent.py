@@ -254,12 +254,69 @@ def process_run(args, key, token, c):
                 "mechanical": r.get("mechanical"),
                 "repair_completed": True,
             }
+            # M5.6d — runnable-API product gate: a serving artifact whose
+            # primary routes fail is not a working API (measured: artifacts
+            # served while their only route crashed on first request). After
+            # the serving tier converges, run the functional suite (pg-mem
+            # disposable DB, auth/write/resilience probes) on the final
+            # rep_dir — the exact bytes reported below. Its own bounded
+            # repair may still rescue defects; functional_passed becomes a
+            # delivery_ready leg for this lane.
+            functional = {"ran": False}
+            if framework == "node-api":
+                serving_ok = (r["final_errors"] == 0 and inst.get("final") == "pass"
+                              and ep not in (None, "missing")
+                              and r.get("runtime_load") == "serving")
+                if serving_ok:
+                    ft0 = time.time()
+                    try:
+                        frep = subprocess.run([sys.executable,
+                                               os.path.join(HERE, "scaffold_node_functest.py"),
+                                               "--dir", rep_dir, "--model", args.model],
+                                              capture_output=True, text=True, encoding="utf-8",
+                                              errors="replace", timeout=3600)
+                        print(frep.stdout[-4000:], flush=True)
+                        if frep.stderr: print(frep.stderr[-1000:], file=sys.stderr, flush=True)
+                    except subprocess.TimeoutExpired:
+                        frep = None
+                        print("functest timed out (3600s) — failing closed", flush=True)
+                    freports = [p for p in
+                                sorted(glob.glob(os.path.join(HERE, "scaffold_functest",
+                                                              "functest_report_*.json")),
+                                       key=os.path.getmtime)
+                                if os.path.getmtime(p) >= ft0 - 2]
+                    fr = json.load(open(freports[-1], encoding="utf-8")) if freports else None
+                    # Same stale-report guard as the check lane, plus the
+                    # mtime bound above (a timed-out run leaves only an older
+                    # report for this same rep_dir — must not count).
+                    if fr and os.path.abspath(fr.get("source", "")) == os.path.abspath(rep_dir):
+                        functional = {
+                            "ran": True, "passed": bool(fr.get("functional_passed")),
+                            "passed_count": sum(1 for t in fr.get("tests", []) if t.get("pass")),
+                            "total": len(fr.get("tests", [])),
+                            "tests": [{"name": t["name"], "pass": t["pass"],
+                                       "status": t["status"], "expect": t.get("expect")}
+                                      for t in fr.get("tests", [])],
+                            "env_diag": fr.get("env_diag"),
+                            "model_calls": fr.get("model_calls"),
+                            "repaired": fr.get("repairs"), "reverted": fr.get("reverted"),
+                            "validator": fr.get("validator"),
+                        }
+                    else:
+                        functional = {"ran": True, "passed": False,
+                                      "error": "functest produced no usable report"}
+                else:
+                    functional = {"ran": False,
+                                  "reason": "serving gate not satisfied — functional tier requires a serving artifact"}
+                evidence["validation"]["functional"] = functional
             files = {}
             for root, _, fns in os.walk(rep_dir):
                 for fn in fns:
                     full = os.path.join(root, fn)
                     rel = os.path.relpath(full, rep_dir).replace("\\", "/")
-                    if rel.startswith(("node_modules/", ".git/")) or rel.endswith(".mjs_twin.mjs"):
+                    if rel.startswith(("node_modules/", ".git/")) or rel.endswith(".mjs_twin.mjs") \
+                            or os.path.basename(rel).startswith(("_pgshim", "_loadcheck", "_destruct",
+                                                                 "_memprobe", "_functest")):
                         continue
                     try: files[rel] = open(full, encoding="utf-8").read()
                     except Exception: pass

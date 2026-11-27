@@ -67,6 +67,13 @@ jobs:
       - name: Python deps (scaffold_repair uses PyYAML for pubspec parsing)
         run: pip install pyyaml
 
+      # Functional-qualification harness (M5.6d): scaffold_node_functest.py
+      # intercepts the artifact's require('pg')/knex dialect onto a pg-mem
+      # in-process Postgres — needs pg-mem+knex resolvable at runtime.
+      - name: Functest harness deps (pg-mem disposable DB)
+        if: inputs.diagnose != 'yes'
+        run: npm ci --prefix scaffold_functest --no-audit --no-fund
+
       # Isolates env-vs-artifact: a stock `flutter create` sample building or
       # not answers whether rc=255 tool crashes are runner-level.
       - name: Toolchain diagnostic (flutter build on a stock sample)
@@ -99,5 +106,6 @@ jobs:
           name: repair-report-${{ github.run_id }}
           path: |
             scaffold_repair/repair_report_*.json
+            scaffold_functest/functest_report_*.json
           if-no-files-found: ignore
           retention-days: 14
