@@ -33,7 +33,7 @@ final_error_list, install, entry_point, manifest_valid}.
 """
 import argparse, glob, hashlib, json, os, re, shutil, subprocess, sys, time
 
-CHECK_VERSION = "node-check-1.2"
+CHECK_VERSION = "node-check-1.3"
 try: sys.stdout.reconfigure(encoding="utf-8", errors="replace"); sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception: pass
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
