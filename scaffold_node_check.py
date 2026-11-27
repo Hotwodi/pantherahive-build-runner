@@ -258,14 +258,72 @@ def resolve_root_relative(proj, spec):
     return None
 
 
+def _match_brace(content, start):
+    """Index just past the '}' matching the '{' at content[start], or None.
+    Skips quoted strings/template literals and line/block comments."""
+    depth, i, n = 0, start, len(content)
+    while i < n:
+        ch = content[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        elif ch in "'\"`":
+            j = i + 1
+            while j < n and content[j] != ch:
+                j += 2 if content[j] == "\\" else 1
+            i = j
+        elif ch == "/" and i + 1 < n and content[i + 1] == "/":
+            j = content.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        elif ch == "/" and i + 1 < n and content[i + 1] == "*":
+            j = content.find("*/", i + 2)
+            i = n if j < 0 else j + 1
+        i += 1
+    return None
+
+
+def _split_top(inner):
+    """Split an object literal's inner text on top-level commas only —
+    commas inside nested {}/()/[] or strings don't split."""
+    parts, depth, cur, i, n = [], 0, [], 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch in "'\"`":
+            j = i + 1
+            while j < n and inner[j] != ch:
+                j += 2 if inner[j] == "\\" else 1
+            cur.append(inner[i:j + 1])
+            i = j + 1
+            continue
+        if ch in "{([":
+            depth += 1
+        elif ch in "})]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    parts.append("".join(cur))
+    return parts
+
+
 def export_names(content):
     """Enumerable exports or None when opaque (module.exports = <expr>).
     CJS: module.exports = {a,b,c} | exports.x = | module.exports.x =
     ESM: export const/function/class x | export {a,b} | export default."""
-    cjs_obj = re.search(r"module\.exports\s*=\s*\{([^}]*)\}", content)
+    cjs_obj = re.search(r"module\.exports\s*=\s*\{", content)
     if cjs_obj:
+        brace = content.index("{", cjs_obj.start())
+        end = _match_brace(content, brace)
+        inner = content[brace + 1:end - 1] if end else ""
         names = set()
-        for part in cjs_obj.group(1).split(","):
+        for part in _split_top(inner):
             part = part.strip()
             if not part:
                 continue
