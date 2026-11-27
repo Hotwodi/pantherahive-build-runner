@@ -1043,7 +1043,7 @@ def main():
         # class static checks can't see (an unexported member callers access,
         # a bad app.use() call). Model rewrites ONE file, named on line 1;
         # accepted only if the project still checks clean AND the load passes.
-        for _rl_try in range(6):
+        for _rl_try in range(8):
             if rl == "serving" or calls >= args.max_calls:
                 break
             ent_src = read(proj, entry_rl)
