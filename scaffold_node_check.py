@@ -33,7 +33,29 @@ final_error_list, install, entry_point, manifest_valid}.
 """
 import argparse, glob, hashlib, json, os, re, shutil, subprocess, sys, time
 
-CHECK_VERSION = "node-check-1.3"
+try:
+    import yaml as _pyyaml
+
+    class _DupCheckLoader(_pyyaml.SafeLoader):
+        pass
+
+    def _dup_construct_mapping(loader, node, deep=False):
+        mapping = {}
+        for k_node, v_node in node.value:
+            k = loader.construct_object(k_node, deep=True)
+            if k in mapping:
+                mark = k_node.start_mark
+                raise ValueError(f"duplicated mapping key '{k}' "
+                                 f"({mark.line + 1}:{mark.column + 1})")
+            mapping[k] = loader.construct_object(v_node, deep=deep)
+        return mapping
+
+    _DupCheckLoader.add_constructor(
+        _pyyaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _dup_construct_mapping)
+except Exception:
+    _pyyaml = None
+
+CHECK_VERSION = "node-check-1.5"
 try: sys.stdout.reconfigure(encoding="utf-8", errors="replace"); sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception: pass
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +70,28 @@ MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 JS_EXT = (".js", ".cjs", ".mjs")
 ENTRY_CANDIDATES = ("index.js", "server.js", "app.js", "src/index.js",
                     "src/server.js", "src/app.js", "main.js")
+# Bare-global detection — `Joi.object(...)` where Joi was never required.
+# node --check is green (just an identifier) but require() crashes at load.
+# Restricted to this known-package ident set used via `IDENT.member(`.
+# Universal object/function attrs — never flag as missing exports when
+# member-accessed on a require-bound ident.
+MEMBER_ATTR_WHITELIST = {
+    "prototype", "default", "name", "length", "constructor", "call", "apply",
+    "bind", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "then",
+    "catch", "finally", "exports", "module", "__esModule", "locals", "keys",
+    "values", "entries", "assign", "create", "defineProperty", "freeze",
+}
+
+KNOWN_PKGS = {
+    "Joi": "joi", "joi": "joi", "z": "zod", "zod": "zod",
+    "_": "lodash", "lodash": "lodash",
+    "express": "express", "axios": "axios", "moment": "moment",
+    "mongoose": "mongoose", "Sequelize": "sequelize", "sequelize": "sequelize",
+    "uuid": "uuid", "bcrypt": "bcrypt", "jwt": "jsonwebtoken",
+    "dotenv": "dotenv", "helmet": "helmet", "morgan": "morgan",
+    "winston": "winston", "knex": "knex", "chalk": "chalk",
+    "debug": "debug", "yaml": "js-yaml", "WebSocket": "ws",
+}
 # Repair ordering: callees before callers — routes depend on controllers,
 # index depends on everything.
 TIERS = [
@@ -74,6 +118,17 @@ def js_files(proj):
         dns[:] = [d for d in dns if d not in ("node_modules", ".git", "dist", "build")]
         for fn in fns:
             if fn.endswith(JS_EXT):
+                out.append(os.path.relpath(os.path.join(root, fn), proj).replace("\\", "/"))
+    return sorted(out)
+
+
+def data_files(proj):
+    out = []
+    for root, dns, fns in os.walk(proj):
+        dns[:] = [d for d in dns if d not in ("node_modules", ".git", "dist", "build")]
+        for fn in fns:
+            if fn.endswith((".yaml", ".yml")) or (
+                    fn.endswith(".json") and fn not in ("package.json", "package-lock.json")):
                 out.append(os.path.relpath(os.path.join(root, fn), proj).replace("\\", "/"))
     return sorted(out)
 
@@ -231,9 +286,25 @@ def export_names(content):
         names |= set(re.findall(r"exports\.([\w$]+)\s*=", content))
         base = re.search(r"module\.exports\s*=\s*([\w$]+)\s*;", content)
         if base and not names:
+            bn = base.group(1)
+            # Single-value export of a declared class/function — member access
+            # on it (require('./svc').TicketsService) is absent unless it's a
+            # universal attr. Marker lets the contract check flag callers.
+            if re.search(rf"(?:class|function)\s+{re.escape(bn)}\b", content):
+                return {"__single_export__"}
             return None  # opaque — module.exports = SomeIdentifier
         return names
+    # `exports.X =` / `module.exports.X =` with no base assignment — the names
+    # ARE enumerable (previously fell through to opaque-None).
+    member_exports = set(re.findall(r"(?:module\.exports|exports)\.([\w$]+)\s*=", content))
+    if member_exports:
+        return member_exports
     names = set(re.findall(r"export\s+(?:async\s+)?(?:const|let|var|function|class)\s+([\w$]+)", content))
+    # CJS file with NO exports at all — require() returns {}. Distinct from
+    # opaque exports: member access AND middleware-position use are broken.
+    if not names and not re.search(r"module\.exports|exports\.[\w$]+\s*=", content) \
+            and not re.search(r"\bexport\b", content):
+        return {"__no_exports__"}
     for blk in re.findall(r"export\s*\{([^}]*)\}", content):
         for n in blk.split(","):
             n = n.strip()
@@ -397,6 +468,160 @@ def check_project(node, npm, proj, phantoms=None):
         if not entry:
             errs.append({"file": "package.json", "line": 1, "code": "missing_entry",
                          "msg": "no resolvable 'main' and no conventional entry (index/server/app).js"})
+
+    # Member-access contract — `auth.authenticate` / `svc.getTickets` /
+    # `require('./svc').TicketsService` where the member isn't in the module's
+    # export surface. The destructure check covers `const {x} = require()`;
+    # member-access is the dominant contract-mismatch form in generated
+    # artifacts (M5.4r3: app.use(auth.authenticate) where authenticate is not
+    # exported — crash invisible to node --check).
+    def member_problem(tgt, member):
+        if tgt not in exports_cache:
+            exports_cache[tgt] = export_names(read(proj, tgt))
+        en = exports_cache[tgt]
+        if en is None or member in MEMBER_ATTR_WHITELIST:
+            return None
+        if "__no_exports__" in en:
+            return "this module exports NOTHING (no module.exports) — require() returns {}"
+        if "__single_export__" in en:
+            # Static members of the exported class ARE valid accesses.
+            statics = set(re.findall(r"\bstatic\s+(?:async\s+)?(?:get\s+|set\s+)?([\w$]+)\s*[=(]",
+                                     read(proj, tgt)))
+            if member in statics:
+                return None
+            return (f"this module exports a single class/function value — "
+                    f"'{member}' is not a static member of it")
+        if member not in en:
+            return f"not exported by this module (exports: {sorted(n for n in en if n != '__single_export__')[:12]})"
+        return None
+
+    for rel in sorted(clean_files):
+        src = strip_comments(contents[rel])
+        for m_b in re.finditer(
+                r"(?:const|let|var)\s+([\w$]+)\s*=\s*require\(['\"](\.[^'\"]+)['\"]\)", src):
+            ident, spec = m_b.group(1), m_b.group(2)
+            tgt = resolve_local(proj, rel, spec)
+            if not tgt:
+                continue
+            for m_m in re.finditer(rf"\b{re.escape(ident)}\.([A-Za-z_$][\w$]*)", src):
+                prob = member_problem(tgt, m_m.group(1))
+                if prob:
+                    errs.append({"file": tgt, "line": src[:m_m.start()].count("\n") + 1,
+                                 "code": "missing_export",
+                                 "msg": f"'{rel}' accesses '{ident}.{m_m.group(1)}' — {prob}"})
+        # Inline requires: `require('./svc').TicketsService` — no bound ident.
+        for m_i in re.finditer(r"require\(['\"](\.[^'\"]+)['\"]\)\.([A-Za-z_$][\w$]*)", src):
+            spec, member = m_i.group(1), m_i.group(2)
+            tgt = resolve_local(proj, rel, spec)
+            if not tgt:
+                continue
+            prob = member_problem(tgt, member)
+            if prob:
+                errs.append({"file": tgt, "line": src[:m_i.start()].count("\n") + 1,
+                             "code": "missing_export",
+                             "msg": f"'{rel}' accesses 'require(\"{spec}\").{member}' — {prob}"})
+
+    # Middleware-shape contract — `app.use(mod)` / `router.use(mod)` where mod
+    # is require-bound to a local file whose exports aren't middleware-shaped
+    # (function, arrow, or an express Router). node --check is green; express
+    # throws "app.use() requires a middleware function" at load. The M5.4r3
+    # artifact shipped this defect in EVERY middleware file (objects exported
+    # where callers pass the module itself to app.use) — an 8-deep crash chain.
+    mw_shaped = re.compile(
+        r"module\.exports\s*=\s*(?:function\b|async\s+function\b|\([^)]*\)\s*=>|"
+        r"[\w$]+\s*=>|.*\.Router\(\s*\)|.*\.Router\s*$)|"
+        r"module\.exports\s*=\s*[\w$]+\s*;?\s*$")
+    for rel in sorted(clean_files):
+        src = strip_comments(contents[rel])
+        binds = {}
+        for m_b in re.finditer(
+                r"(?:const|let|var)\s+([\w$]+)\s*=\s*require\(['\"](\.[^'\"]+)['\"]\)", src):
+            tgt = resolve_local(proj, rel, m_b.group(2))
+            if tgt:
+                binds[m_b.group(1)] = tgt
+        # Bare module args in middleware position: app.use(mod) and route
+        # methods .get/.post/.put/.delete/.patch('path', MW, handler). Only
+        # idents NOT followed by '.' count (svc.handler is a member, not the
+        # module) and not inside calls (rateLimit({..}) is an expression arg).
+        for m_u in re.finditer(
+                r"\b(?:app|router|\w*[Rr]outer)\.(?:use|get|post|put|delete|patch)\s*\(([^)]*)\)", src):
+            args = m_u.group(1)
+            for m_a in re.finditer(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?=[,\)]|$)", args):
+                ident = m_a.group(1)
+                tgt = binds.get(ident)
+                if not tgt or tgt not in contents:
+                    continue
+                tsrc = strip_comments(contents[tgt])
+                en_t = export_names(tsrc)
+                if en_t is not None and "__no_exports__" in en_t:
+                    errs.append({"file": tgt, "line": src[:m_u.start()].count("\n") + 1,
+                                 "code": "bad_middleware_export",
+                                 "msg": f"'{rel}' passes this module as middleware "
+                                        f"('{m_u.group(0)[:60]}') — it exports NOTHING"})
+                    continue
+                if mw_shaped.search(tsrc):
+                    continue
+                if "module.exports" not in tsrc:
+                    errs.append({"file": tgt, "line": src[:m_u.start()].count("\n") + 1,
+                                 "code": "bad_middleware_export",
+                                 "msg": f"'{rel}' passes this module as middleware "
+                                        f"('{m_u.group(0)[:60]}') — it has no module.exports"})
+                    continue
+                errs.append({"file": tgt, "line": src[:m_u.start()].count("\n") + 1,
+                             "code": "bad_middleware_export",
+                             "msg": f"'{rel}' passes this module as middleware "
+                                    f"('{m_u.group(0)[:60]}') — it must export a middleware "
+                                    f"function or Router, not an object/class"})
+
+    # Bare-global package use — `Joi.object(...)` where Joi was never required
+    # in THIS file. The M5.4r3 artifact crashed on this (joi declared in
+    # package.json, never imported into the routes file). Bound idents:
+    # const/let/var/function/class/import names, destructure names, and
+    # function/arrow params (known-package names as params stay safe).
+    for rel in sorted(clean_files):
+        src = strip_comments(contents[rel])
+        bound = set(re.findall(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)|"
+                               r"function\s+([A-Za-z_$][\w$]*)|"
+                               r"class\s+([A-Za-z_$][\w$]*)|"
+                               r"import\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)", src))
+        bound = {b for grp in bound for b in grp if b}
+        for dnames in re.findall(r"(?:const|let|var|import)\s*\{([^}]*)\}", src):
+            bound |= {re.sub(r"[^A-Za-z0-9_$].*$", "", n.split(":")[0].strip())
+                      for n in dnames.split(",") if n.strip()}
+        for params in re.findall(r"function\s*[\w$]*\s*\(([^)]*)\)|\(([^)]*)\)\s*=>|"
+                                 r"(?:^|[^.\w$])([\w$]+)\s*=>", src):
+            bound |= {p.strip().split("=")[0].strip() for grp in params
+                      for p in grp.split(",") if p.strip()}
+        for ident, pkg in KNOWN_PKGS.items():
+            if ident in bound:
+                continue
+            m_use = re.search(rf"(?<![.\w$]){re.escape(ident)}\.([A-Za-z_$][\w$]*)\s*\(", src)
+            if m_use:
+                errs.append({"file": rel, "line": src[:m_use.start()].count("\n") + 1,
+                             "code": "missing_import", "ident": ident, "pkg": pkg,
+                             "msg": f"'{ident}.{m_use.group(1)}' used but '{ident}' is never "
+                                    f"required in this file — add require('{pkg}')"})
+
+    # Data files — YAML/JSON assets loaded at runtime must parse. The M5.4r3
+    # artifact shipped openapi.yaml with a duplicated `get:` mapping key:
+    # js-yaml threw at require-time (crash invisible to every JS check).
+    for rel in data_files(proj):
+        c = read(proj, rel)
+        try:
+            if rel.endswith((".yaml", ".yml")):
+                if _pyyaml is None:
+                    continue
+                _pyyaml.load(c, _DupCheckLoader)
+            else:
+                json.loads(c)
+        except Exception as e:
+            msg = str(e).replace("\n", " ")
+            line = 1
+            m_ln = re.search(r"\((\d+):(\d+)\)|line (\d+)", msg)
+            if m_ln:
+                line = int(next(g for g in m_ln.groups() if g))
+            errs.append({"file": rel, "line": line, "code": "invalid_data_file",
+                         "msg": f"file does not parse: {msg[:200]}"})
     return errs, 0
 
 
@@ -567,6 +792,31 @@ def mechanical_fixes(proj, errs, ctx):
             write(proj, rel, (m.group(1).lstrip() + "\n" if m.group(1) else "") + c[m.end():])
             applied.append(f"{rel}: dropped fence language-marker line")
 
+    # missing_import — `Joi.object()` where Joi was never required. Inject the
+    # require after the last leading require/import line (or at top). Also
+    # declare the package if absent — the injected specifier would otherwise
+    # surface as undeclared_dependency next pass.
+    for e in [e for e in errs if e["code"] == "missing_import" and e.get("pkg")]:
+        rel, ident, pkg = e["file"], e["ident"], e["pkg"]
+        c = read(proj, rel)
+        req_line = f'const {ident} = require("{pkg}");'
+        if req_line in c:
+            continue
+        lines = c.split("\n")
+        insert_at = 0
+        for i, ln in enumerate(lines[:40]):
+            if re.match(r"\s*(?:const|let|var)\s+.*=\s*require\(|^import\s", ln):
+                insert_at = i + 1
+        lines.insert(insert_at, req_line)
+        write(proj, rel, "\n".join(lines))
+        applied.append(f"{rel}: injected {req_line} (bare global '{ident}')")
+        if mani_state == "ok":
+            deps_obj = mani.setdefault("dependencies", {})
+            if pkg not in deps_obj and pkg not in (mani.get("devDependencies") or {}):
+                deps_obj[pkg] = "*"
+                write(proj, "package.json", json.dumps(mani, indent=2))
+                applied.append(f"package.json: declared {pkg}@* (runtime dep)")
+
     # invalid name -> sanitize.
     if mani_state == "ok":
         nm = str(mani.get("name") or "")
@@ -698,8 +948,11 @@ def runtime_load(node, proj, entry):
             "process.env.NODE_ENV = process.env.NODE_ENV || 'test';\n"
             "try { require(process.cwd() + '/' + process.argv[2]); }\n"
             "catch (e) { console.error('LOAD_FAIL', e.message);"
-            " (e.stack || '').split('\\n').filter(l => l.includes(process.cwd()))"
-            "   .slice(0, 3).forEach(l => console.error('AT', l.trim()));"
+            " (e.stack || '').split('\\n')"
+            "   .filter(l => l.includes(process.cwd()) && !l.includes('node_modules'))"
+            "   .slice(0, 6).forEach(l => console.error('AT', l.trim()));"
+            " (e.stack || '').split('\\n').filter(l => l.includes('node_modules'))"
+            "   .slice(0, 2).forEach(l => console.error('AT', l.trim()));"
             " process.exit(1); }\n"
             "const http = require('http'); let tries = 0;\n"
             "const probe = () => {\n"
@@ -713,7 +966,7 @@ def runtime_load(node, proj, entry):
             " setTimeout(probe, 400); };\n"
             "probe();\n")
         rc, out = sh(f'"{node}" _loadcheck.js "{entry}"', proj, 45)
-        tail = " | ".join(t.strip() for t in out.strip().splitlines() if t.strip())[:600]
+        tail = " | ".join(t.strip() for t in out.strip().splitlines() if t.strip())[:900]
         if rc == 124:
             return "fail", "load timed out (module blocked the event loop)"
         if rc == 0:
@@ -726,6 +979,106 @@ def runtime_load(node, proj, entry):
             os.remove(loader)
         except Exception:
             pass
+
+
+DESTRUCT_PROBE_SRC = r'''
+const fs = require("fs"), path = require("path");
+const root = path.resolve(process.argv[2] || ".");
+const rows = [];
+function walk(d) {
+  for (const f of fs.readdirSync(d)) {
+    const p = path.join(d, f), st = fs.statSync(p);
+    if (st.isDirectory()) {
+      if (f !== "node_modules" && !f.startsWith(".") && f !== "dist" && f !== "build") walk(p);
+      continue;
+    }
+    if (!/\.(cjs|js|mjs)$/.test(f)) continue;
+    const src = fs.readFileSync(p, "utf8");
+    const re = /(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(\s*['"]([^'".][^'"]*)['"]\s*\)/g;
+    let m;
+    while ((m = re.exec(src)))
+      rows.push([path.relative(root, p).replace(/\\/g, "/"), m[1], m[2]]);
+  }
+}
+walk(root);
+const cache = {};
+for (const [file, names, spec] of rows) {
+  if (!(spec in cache)) { try { cache[spec] = Object.keys(require(spec)); } catch (e) { cache[spec] = null; } }
+  const keys = cache[spec]; if (!keys) continue;
+  const wanted = names.split(",")
+    .map(s => s.trim().split(":")[0].trim())
+    .map(n => n.replace(/[^A-Za-z0-9_$].*$/, "")).filter(Boolean);
+  const missing = wanted.filter(n => !keys.includes(n));
+  if (missing.length) console.log(JSON.stringify({ file, pkg: spec, missing, real: keys.slice(0, 80) }));
+}
+'''
+
+
+def destructure_probe(node, proj):
+    """Post-install: every `const {a,b} = require('pkg')` name verified against
+    the package's REAL export surface (node_modules must be installed). The
+    M5.4r3 artifact shipped `const { Joi, validate } = require('joi')` — Joi is
+    the default export, not a member; `Joi.object` crashed at load with a bare
+    'undefined' TypeError the model couldn't locate. Unresolvable specs (ESM,
+    devDeps absent under --omit=dev) are skipped conservatively."""
+    probe = os.path.join(proj, "_destruct_probe.cjs")
+    try:
+        open(probe, "w").write(DESTRUCT_PROBE_SRC)
+        rc, out = sh(f'"{node}" _destruct_probe.cjs .', proj, 60)
+    except Exception as e:
+        return [{"probe_error": str(e)}]
+    finally:
+        try:
+            os.remove(probe)
+        except Exception:
+            pass
+    findings = []
+    for ln in out.strip().splitlines():
+        ln = ln.strip()
+        if ln.startswith("{"):
+            try:
+                findings.append(json.loads(ln))
+            except Exception:
+                pass
+    return findings
+
+
+def pkg_member_surface(node, proj, pkg, root_call):
+    """Real API surface of an installed package: export keys, plus the method
+    list of `require(pkg).<root_call>()` — the object a fluent chain actually
+    operates on (e.g. joi.number() exposes .integer()/.min()/.max(), not the
+    zod-style .int()/.nonempty() the generator hallucinated)."""
+    scr = os.path.join(proj, "_memprobe.cjs")
+    try:
+        open(scr, "w").write(
+            "const m = require(" + json.dumps(pkg) + ");\n"
+            "console.log('EXPORTS ' + JSON.stringify(Object.keys(m).slice(0, 60)));\n"
+            "try {\n"
+            "  const o = m." + re.sub(r"[^A-Za-z0-9_$]", "", root_call) + "();\n"
+            "  const names = new Set(); let cur = o;\n"
+            "  while (cur && cur !== Object.prototype) {\n"
+            "    Object.getOwnPropertyNames(cur).forEach(n => names.add(n));\n"
+            "    cur = Object.getPrototypeOf(cur);\n"
+            "  }\n"
+            "  console.log('METHODS ' + JSON.stringify(\n"
+            "    [...names].filter(n => n !== 'constructor' && !n.startsWith('_')).slice(0, 80)));\n"
+            "} catch (e) { console.log('METHODS_ERR ' + e.message); }\n")
+        _rc, out = sh(f'"{node}" _memprobe.cjs', proj, 30)
+    except Exception:
+        return ""
+    finally:
+        try:
+            os.remove(scr)
+        except Exception:
+            pass
+    exps = re.search(r"EXPORTS (.*)", out)
+    meths = re.search(r"METHODS (.*)", out)
+    parts = []
+    if exps:
+        parts.append(f"exports: {exps.group(1)[:400]}")
+    if meths:
+        parts.append(f"{root_call}() methods: {meths.group(1)[:500]}")
+    return " | ".join(parts)
 
 
 def clean_install_state(proj):
@@ -956,16 +1309,27 @@ def main():
             diags = "\n".join(f"  line {e['line']}: {e['msg']} [{e['code']}]" for e in cur)
             requs = "\n".join(f"  REQUIRED BY CALLERS: {e['msg']}"
                               for e in cur if e["code"] == "missing_export")
+            if any(e["code"] == "missing_export" for e in cur):
+                requs += ("\n  CONTRACT: callers access these members ON THE MODULE "
+                          "ITSELF (mod.member) — export every one as a module member "
+                          "(module.exports = {name1, name2} / exports.name =) or export "
+                          "a ready instance. Putting them only on a class/prototype does "
+                          "NOT satisfy the callers.")
             digests = "\n".join(digest_js(f, read(proj, f)) for f in js_files(proj)[:14])
-            prompt = (f"Repair ONE file in a generated Node.js project so it passes "
-                      f"`node --check` and satisfies its import/export contract.\n\n"
+            goal = ("it parses correctly and keeps its structure/purpose" if not target.endswith(JS_EXT)
+                    else "it passes `node --check` and satisfies its import/export contract")
+            rules = ("RULES: fix every diagnostic; preserve the document's structure and "
+                     "intent. Output ONLY the complete corrected file content — no fences, "
+                     "no commentary." if not target.endswith(JS_EXT)
+                     else "RULES: fix every diagnostic; keep the module's API surface "
+                     "(exports callers use must exist, same names); CommonJS unless "
+                     "the file already uses ESM. Output ONLY the complete corrected "
+                     "file content — no fences, no commentary.")
+            prompt = (f"Repair ONE file in a generated Node.js project so {goal}.\n\n"
                       f"FILE: {target}\n\nDIAGNOSTICS:\n{diags}\n{requs}\n\n"
                       f"CURRENT CONTENT:\n{content[:8000]}\n\n"
                       f"SIBLING DECLARATIONS:\n{digests[:1600]}\n\n"
-                      f"RULES: fix every diagnostic; keep the module's API surface "
-                      f"(exports callers use must exist, same names); CommonJS unless "
-                      f"the file already uses ESM. Output ONLY the complete corrected "
-                      f"file content — no fences, no commentary.")
+                      f"{rules}")
             nc = model_run(prompt, args, token)
             calls += 1
             if len(nc) < 20 or nc == content:
@@ -1030,6 +1394,57 @@ def main():
     else:
         rep["install"]["final"] = "skipped"
 
+    # Destructure probe — with node_modules installed, every
+    # `const {a,b} = require('pkg')` name is verified against the package's
+    # REAL exports. Findings get a bounded model repair carrying the real
+    # export keys (same evidence pattern as the flutter lane's
+    # RESOLVED PACKAGE APIs), accepted only if the file re-probes clean.
+    rep["destructure_findings"] = []
+    if rep["install"].get("final_prod") == "pass":
+        findings = [f for f in destructure_probe(node, proj) if "file" in f]
+        rep["destructure_findings"] = findings
+        if findings:
+            print(f"== destructure probe: {len(findings)} bad destructures", flush=True)
+            by_file = {}
+            for f in findings:
+                by_file.setdefault(f["file"], []).append(f)
+            for rel in sorted(by_file, key=lambda r: -len(by_file[r]))[:6]:
+                if calls >= args.max_calls:
+                    break
+                content = read(proj, rel)
+                det = "\n".join(
+                    f"  require('{f['pkg']}'): missing {f['missing']} — real exports: {f['real'][:40]}"
+                    for f in by_file[rel])
+                prompt = (f"A generated Node.js file destructures names that do NOT exist on "
+                          f"the installed packages' real exports (verified against node_modules):\n"
+                          f"{det}\n\nFILE {rel}:\n{content[:14000]}\n\n"
+                          f"RULES: rewrite the requires so every destructured name exists — use "
+                          f"the default export (const X = require('pkg')), a real listed member, or "
+                          f"drop the import and inline the logic. Keep the file's purpose and all "
+                          f"its exports. Reply 'FILE: <path>' on the first line, then the complete "
+                          f"corrected file. No commentary.")
+                nc = model_run(prompt, args, token)
+                calls += 1
+                mfile = re.match(r"FILE:\s*([^\s]+)\s*\n(.*)", nc, re.S)
+                if not mfile or mfile.group(1) != rel:
+                    rep["reverted"].append(f"destructure repair {rel}: bad model output")
+                    print(f"   .. destructure repair {rel}: model output unusable", flush=True)
+                    continue
+                write(proj, rel, clean(mfile.group(2)))
+                ok_syntax = not node_check_file(node, proj, rel, read(proj, rel),
+                                                str((load_manifest(proj)[0] or {}).get("type") or "").lower())
+                still = [f for f in destructure_probe(node, proj)
+                         if f.get("file") == rel]
+                if ok_syntax and not still:
+                    rep["repaired"].append(f"{rel} (destructure fix)")
+                    print(f"   .. destructure repair {rel}: clean", flush=True)
+                else:
+                    write(proj, rel, content)
+                    rep["reverted"].append(f"destructure repair {rel}")
+                    print(f"   .. destructure repair {rel}: reverted "
+                          f"(syntax={'ok' if ok_syntax else 'BAD'} remaining={len(still)})", flush=True)
+            rep["destructure_findings_final"] = [f for f in destructure_probe(node, proj) if "file" in f]
+
     # Runtime load smoke — runs against the production dep set installed by
     # the --omit=dev leg. Syntax+install green is not proof the entry module
     # loads (fence-marker remnants crash at require-time).
@@ -1039,11 +1454,34 @@ def main():
     if rep["install"].get("final_prod") == "pass" and entry_rl:
         rl, rl_tail = runtime_load(node, proj, entry_rl)
         print(f"== runtime load ({entry_rl}): {rl}", flush=True)
+        # Framework/plugin version-mismatch remediation — plugins authored for
+        # fastify@4 declared as `*` resolve fastify@5 and throw
+        # FST_ERR_PLUGIN_VERSION_MISMATCH at register-time. Pin the framework
+        # to the major the plugins target and reinstall once (deterministic —
+        # the model keeps choosing to keep both frameworks instead).
+        for _pin_try in range(2):
+            if rl != "fail" or "FST_ERR_PLUGIN_VERSION_MISMATCH" not in rl_tail:
+                break
+            mani_p, st_p = load_manifest(proj)
+            if st_p != "ok" or "fastify" not in (mani_p.get("dependencies") or {}):
+                break
+            mani_p["dependencies"]["fastify"] = "^4"
+            write(proj, "package.json", json.dumps(mani_p, indent=2))
+            rep["mechanical"].append("package.json: fastify -> ^4 (plugin version mismatch)")
+            print("   .. fastify plugin version mismatch -> pinning fastify@^4, reinstalling", flush=True)
+            clean_install_state(proj)
+            try:
+                sh(f'"{npm}" install --omit=dev --no-audit --no-fund --ignore-scripts --loglevel=error',
+                   proj, 900)
+            except Exception:
+                pass
+            rl, rl_tail = runtime_load(node, proj, entry_rl)
+            print(f"   .. post-pin runtime load: {rl}", flush=True)
         # Bounded repair on a require-time crash — the only evidence for the
         # class static checks can't see (an unexported member callers access,
         # a bad app.use() call). Model rewrites ONE file, named on line 1;
         # accepted only if the project still checks clean AND the load passes.
-        for _rl_try in range(8):
+        for _rl_try in range(10):
             if rl == "serving" or calls >= args.max_calls:
                 break
             ent_src = read(proj, entry_rl)
@@ -1064,14 +1502,49 @@ def main():
                     at_ln = int(m_at.group(2))
                     at_line = read(proj, at_rel).splitlines()[at_ln - 1]
                     hits = []
+                    # Local-module bindings: ident.member -> member of <file>.
+                    # Package bindings: ident.member -> member of package
+                    # '<pkg>' — fluent-API misuse (Joi.number().int()) crashes
+                    # here and anchors the model to the WRONG file otherwise.
+                    at_src = read(proj, at_rel)
+                    pkg_calls = []
                     for ident, spec in re.findall(
-                            r"(?:const|let|var)\s+([\w$]+)\s*=\s*require\(['\"](\.[^'\"]+)['\"]\)",
-                            read(proj, at_rel)):
-                        tgt = resolve_local(proj, at_rel, spec)
+                            r"(?:const|let|var)\s+([\w$]+)\s*=\s*require\(['\"]([^'\"]+)['\"]\)", at_src):
                         for mem in re.findall(rf"\b{re.escape(ident)}\.([\w$]+)", at_line):
-                            hits.append(f"'{ident}.{mem}' resolves to member '{mem}' of {tgt}")
+                            if spec.startswith(("./", "../")):
+                                tgt = resolve_local(proj, at_rel, spec)
+                                hits.append(f"'{ident}.{mem}' resolves to member '{mem}' of {tgt}")
+                            else:
+                                hits.append(f"'{ident}.{mem}' resolves to member '{mem}' of installed package '{spec}'")
+                                pkg_calls.append((spec, mem))
+                    for dnames, spec in re.findall(
+                            r"(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(['\"]([^'\"]+)['\"]\)", at_src):
+                        for dn in dnames.split(","):
+                            ident = dn.strip().split(":")[0].strip()
+                            ident = re.sub(r"[^A-Za-z0-9_$].*$", "", ident)
+                            if not ident:
+                                continue
+                            for mem in re.findall(rf"\b{re.escape(ident)}\.([\w$]+)", at_line):
+                                if spec.startswith(("./", "../")):
+                                    tgt = resolve_local(proj, at_rel, spec)
+                                    hits.append(f"'{ident}.{mem}' resolves to member '{mem}' of {tgt}")
+                                else:
+                                    hits.append(f"'{ident}.{mem}' resolves to member '{mem}' of installed package '{spec}'")
+                                    pkg_calls.append((spec, mem))
                     blob += (f"CRASH SITE {at_rel}:{at_ln}: `{at_line.strip()}`\n"
-                             + "\n".join("  " + h for h in hits) + "\n")
+                             + "\n".join("  " + h for h in hits)
+                             + ("" if hits else "  (no require-bound identifier on this line — "
+                                               "fix the expression itself or an identifier bound above)\n")
+                             + "\n")
+                    # Real API surfaces for package members on the crash line —
+                    # fluent-chain misuse (joi.number().int()) needs the
+                    # installed package's real methods, not model memory.
+                    for spec, root_call in dict.fromkeys(pkg_calls):
+                        surf = pkg_member_surface(node, proj, spec, root_call)
+                        if surf:
+                            blob += f"REAL API '{spec}': {surf}\n"
+                    if pkg_calls:
+                        blob += "\n"
                 except Exception:
                     pass
             # Two-level require walk — the crashing module is often one step
@@ -1112,12 +1585,30 @@ def main():
                 en = export_names(read(proj, cand))
                 desc = sorted(en) if isinstance(en, set) else ("opaque (module.exports = <expr>)" if en is None else "?")
                 blob += f"  {cand}: {desc}\n"
+            if m_at:
+                # Directed repair — the AT frame is authoritative: the crash
+                # is INSIDE this file. The model chooses nothing; it rewrites
+                # the crash-site file. (Free file-choice lets the model anchor
+                # to unrelated blob files — 8/8 wasted attempts observed.)
+                at_rel = os.path.relpath(m_at.group(1), proj).replace("\\", "/")
+            else:
+                # No project frame in the stack — the crash is inside a
+                # dependency call (plugin register, yaml.load). The entry is
+                # the caller of last resort; free file-choice lets the model
+                # guess random files (6 wasted reverts on rateLimiting.js).
+                at_rel = entry_rl
             prompt = (f"A generated Node.js project's entry crashes at require-time.\n\n"
-                      f"CRASH: {rl_tail[:300]}\n\n{blob[:18000]}"
-                      f"RULES: identify the ONE file whose fix makes require succeed "
-                      f"(exports the entry uses must exist; a bad call site may be "
-                      f"corrected). Reply 'FILE: <path>' on the first line, then the "
-                      f"complete corrected file content. No commentary.")
+                      f"CRASH: {rl_tail[:500]}\n\n{blob[:18000]}"
+                      f"TARGET FILE (must be the file you rewrite): {at_rel}\n"
+                      f"FILE {at_rel} CONTENT:\n{read(proj, at_rel)[:14000]}\n\n"
+                      f"RULES: rewrite THIS file so the crash no longer throws "
+                      f"(use the REAL API surfaces above; if a dependency call "
+                      f"is wrong — e.g. a plugin/framework registration that "
+                      f"conflicts with the installed versions — fix or REMOVE "
+                      f"the call here; a redundant second framework next to an "
+                      f"already-working express server should be dropped). Keep "
+                      f"the file's purpose and exports. Reply 'FILE: {at_rel}' "
+                      f"on the first line, then the complete corrected file. No commentary.")
             nc = model_run(prompt, args, token)
             calls += 1
             mfile = re.match(r"FILE:\s*([^\s]+)\s*\n(.*)", nc, re.S)
@@ -1131,8 +1622,12 @@ def main():
             # Chain tolerance: load defects stack — a fix that makes the crash
             # MOVE (different message, or fail -> load_only/serving) fixed its
             # defect even though the load still isn't serving. An identical
-            # crash or new check errors = no fix. 'serving' is the only finish.
-            if e2 or (rl2 == "fail" and rl_tail2 == rl_tail):
+            # crash or NEW check errors vs the pre-loop baseline = no fix.
+            # (Baseline may legitimately be nonzero — static errors are being
+            # converged in the main loop, not by the rl repair.)
+            base_keys = {(e["file"], e["code"], e["msg"]) for e in errs}
+            if ([e for e in e2 if (e["file"], e["code"], e["msg"]) not in base_keys]
+                    or (rl2 == "fail" and rl_tail2 == rl_tail)):
                 write(proj, tf, orig)
                 rep["reverted"].append(f"runtime-load repair {tf}")
                 print(f"   .. runtime-load repair {tf}: errs={len(e2)} load={rl2} — reverted", flush=True)
@@ -1142,6 +1637,28 @@ def main():
             rl, rl_tail, errs = rl2, rl_tail2, e2
         rep["runtime_load"] = rl
         rep["runtime_load_tail"] = rl_tail
+        # The mismatch surfaces at the END of a repair chain (last crash
+        # before serving) — re-check after the repair loop, not only before.
+        for _pin_try in range(2):
+            if rl != "fail" or "FST_ERR_PLUGIN_VERSION_MISMATCH" not in rl_tail:
+                break
+            mani_p, st_p = load_manifest(proj)
+            if st_p != "ok" or "fastify" not in (mani_p.get("dependencies") or {}):
+                break
+            mani_p["dependencies"]["fastify"] = "^4"
+            write(proj, "package.json", json.dumps(mani_p, indent=2))
+            rep["mechanical"].append("package.json: fastify -> ^4 (plugin version mismatch)")
+            print("   .. fastify plugin version mismatch -> pinning fastify@^4, reinstalling", flush=True)
+            clean_install_state(proj)
+            try:
+                sh(f'"{npm}" install --omit=dev --no-audit --no-fund --ignore-scripts --loglevel=error',
+                   proj, 900)
+            except Exception:
+                pass
+            rl, rl_tail = runtime_load(node, proj, entry_rl)
+            rep["runtime_load"] = rl
+            rep["runtime_load_tail"] = rl_tail
+            print(f"   .. post-pin runtime load: {rl}", flush=True)
 
     errs, warns = check_project(node, npm, proj, ctx["phantoms"])
     rep["final_errors"] = len(errs)
