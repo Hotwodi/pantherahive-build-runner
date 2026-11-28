@@ -112,6 +112,24 @@ def tier(path):
     return 2
 
 
+CANONICAL_PATHS = {
+    "src/index.js", "src/db.js",
+    "src/middleware/auth.js", "src/middleware/validate.js",
+    "src/middleware/rateLimit.js", "src/middleware/error.js",
+    ".env.example", "Dockerfile",
+}
+
+
+def is_canonical_file(proj, rel):
+    """Platform-written infra — fixed paths AND `// Canonical` banners. It is
+    correct by construction: a model repair write to it either masks a
+    platform bug or drifts the contract surface (measured: rl-repair rewrote
+    canonical src/index.js on run a1014d54 — dropping the banner marker —
+    while the real crash was routes/rooms.js). package.json is excluded —
+    mechanical_fixes legitimately declares deps into it."""
+    return rel in CANONICAL_PATHS or "// Canonical" in read(proj, rel)[:400]
+
+
 def js_files(proj):
     out = []
     for root, dns, fns in os.walk(proj):
@@ -1553,6 +1571,9 @@ def main():
             cur = [e for e in errs if e["file"] == target]
             if not cur:
                 continue
+            if is_canonical_file(proj, target):
+                rep["reverted"].append(target + " (canonical platform-owned — repair refused)")
+                continue
             content = read(proj, target)
             if target == "package.json" and not content:
                 continue
@@ -1741,19 +1762,17 @@ def main():
             # names the exact module + missing member. Without this the model
             # anchors to a file it already touched instead of the culprit.
             m_at = None
-            for _at_line in rl_tail.splitlines():
-                if not _at_line.lstrip().startswith("AT"):
-                    continue
-                # Any project path:line(:col) in an AT line — bare headers
-                # (`AT C:\...\services\x.js:5` for SyntaxError) AND frames
-                # (`at fn (C:\...\x.js:5:5)`). First project match wins:
-                # stack order puts the culprit file ahead of the requiring
-                # `at Object.<anonymous>` frame (measured: a services/rooms.js
-                # SyntaxError previously mis-targeted routes/rooms.js).
-                m_c = re.search(
-                    r"([A-Za-z]:[\\/][^\s():]+\.(?:js|cjs|mjs|ts|json)):(\d+)(?::\d+)?",
-                    _at_line)
-                if not m_c or not os.path.isfile(m_c.group(1)):
+            # Any project path:line(:col) after an AT marker — bare headers
+            # (`AT C:\...\services\x.js:5` for SyntaxError) AND frames
+            # (`at fn (C:\...\x.js:5:5)`). First project match wins: stack
+            # order puts the culprit file ahead of the requiring
+            # `at Object.<anonymous>` frame (measured: a services/rooms.js
+            # SyntaxError previously mis-targeted routes/rooms.js). The tail
+            # is ` | `-joined — scan globally, not per-line.
+            for m_c in re.finditer(
+                    r"AT\s+[^\n|]*?([A-Za-z]:[\\/][^\s():|]+\.(?:js|cjs|mjs|ts|json)):(\d+)(?::\d+)?",
+                    rl_tail):
+                if not os.path.isfile(m_c.group(1)):
                     continue
                 _c = os.path.relpath(m_c.group(1), proj).replace("\\", "/")
                 if not _c.startswith("node_modules") and not _c.startswith(".."):
@@ -1860,6 +1879,15 @@ def main():
                 # the caller of last resort; free file-choice lets the model
                 # guess random files (6 wasted reverts on rateLimiting.js).
                 at_rel = entry_rl
+            if is_canonical_file(proj, at_rel):
+                # Canonical infra is correct by construction — a crash frame
+                # inside it means a caller violates the contract, not that the
+                # platform file is wrong. Rewriting it drifts the surface AND
+                # can't fix the caller (measured: 9 accepted index.js rewrites
+                # on 7b5467ba, 1 on a1014d54 — the crash was elsewhere).
+                print(f"   .. runtime-load repair: {at_rel} is canonical — refusing to rewrite", flush=True)
+                rep["reverted"].append(f"{at_rel} (canonical platform-owned — repair refused)")
+                break
             prompt = (f"A generated Node.js project's entry crashes at require-time.\n\n"
                       f"CRASH: {rl_tail[:500]}\n\n{blob[:18000]}"
                       f"TARGET FILE (must be the file you rewrite): {at_rel}\n"
