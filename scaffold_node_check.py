@@ -521,8 +521,14 @@ def check_project(node, npm, proj, phantoms=None):
                             continue
                         missing = [n for n in wanted if n and n not in en]
                         if missing:
-                            errs.append({"file": tgt, "line": 1, "code": "missing_export",
-                                         "msg": f"'{rel}' destructures {missing} — not exported by this module"})
+                            if is_canonical_file(proj, tgt):
+                                errs.append({"file": rel, "line": 1, "code": "missing_export",
+                                             "msg": f"destructures {missing} from canonical '{tgt}' — "
+                                                    f"the platform-owned module exports a FIXED set; "
+                                                    f"change THIS file to use only existing exports"})
+                            else:
+                                errs.append({"file": tgt, "line": 1, "code": "missing_export",
+                                             "msg": f"'{rel}' destructures {missing} — not exported by this module"})
             else:
                 if spec in builtins:
                     continue
@@ -591,9 +597,16 @@ def check_project(node, npm, proj, phantoms=None):
             for m_m in re.finditer(rf"\b{re.escape(ident)}\.([A-Za-z_$][\w$]*)", src):
                 prob = member_problem(tgt, m_m.group(1))
                 if prob:
-                    errs.append({"file": tgt, "line": src[:m_m.start()].count("\n") + 1,
-                                 "code": "missing_export",
-                                 "msg": f"'{rel}' accesses '{ident}.{m_m.group(1)}' — {prob}"})
+                    if is_canonical_file(proj, tgt):
+                        errs.append({"file": rel, "line": src[:m_m.start()].count("\n") + 1,
+                                     "code": "missing_export",
+                                     "msg": f"accesses '{ident}.{m_m.group(1)}' on canonical '{tgt}' — "
+                                            f"the platform-owned module exports a FIXED set; change "
+                                            f"THIS file to use only existing exports"})
+                    else:
+                        errs.append({"file": tgt, "line": src[:m_m.start()].count("\n") + 1,
+                                     "code": "missing_export",
+                                     "msg": f"'{rel}' accesses '{ident}.{m_m.group(1)}' — {prob}"})
         # Inline requires: `require('./svc').TicketsService` — no bound ident.
         for m_i in re.finditer(r"require\(['\"](\.[^'\"]+)['\"]\)\.([A-Za-z_$][\w$]*)", src):
             spec, member = m_i.group(1), m_i.group(2)
@@ -602,9 +615,15 @@ def check_project(node, npm, proj, phantoms=None):
                 continue
             prob = member_problem(tgt, member)
             if prob:
-                errs.append({"file": tgt, "line": src[:m_i.start()].count("\n") + 1,
-                             "code": "missing_export",
-                             "msg": f"'{rel}' accesses 'require(\"{spec}\").{member}' — {prob}"})
+                if is_canonical_file(proj, tgt):
+                    errs.append({"file": rel, "line": src[:m_i.start()].count("\n") + 1,
+                                 "code": "missing_export",
+                                 "msg": f"accesses 'require(\"{spec}\").{member}' on canonical "
+                                        f"'{tgt}' — fixed export set; change THIS file"})
+                else:
+                    errs.append({"file": tgt, "line": src[:m_i.start()].count("\n") + 1,
+                                 "code": "missing_export",
+                                 "msg": f"'{rel}' accesses 'require(\"{spec}\").{member}' — {prob}"})
 
     # Middleware-shape contract — `app.use(mod)` / `router.use(mod)` where mod
     # is require-bound to a local file whose exports aren't middleware-shaped
@@ -807,7 +826,10 @@ def check_project(node, npm, proj, phantoms=None):
                     continue
                 got = 0 if not args.strip() else len(args.split(","))
                 if got != want:
-                    errs.append({"file": tgt,
+                    # Canonical services are platform-owned — the CALLER must
+                    # adapt (repair on the service file would be refused).
+                    efile = rel if is_canonical_file(proj, tgt) else tgt
+                    errs.append({"file": efile,
                                  "line": src[:pos].count("\n") + 1,
                                  "code": "contract_arity",
                                  "msg": f"{rel} calls svc.{fn} with {got} arg(s) "
