@@ -952,6 +952,60 @@ def mechanical_fixes(proj, errs, ctx):
             write(proj, rel, (m.group(1).lstrip() + "\n" if m.group(1) else "") + c[m.end():])
             applied.append(f"{rel}: dropped fence language-marker line")
 
+    # TypeScript parameter properties / access modifiers — never valid JS:
+    # `constructor(private db)` / `(private readonly x: T)`. The canonical
+    # contract says "no classes" but the model emits them anyway; the emitted
+    # body usually already contains `this.x = x`, so stripping the modifier
+    # (and a trailing `: Type` annotation) is the minimal deterministic fix —
+    # measured: abbdb53d delivered `constructor(private db) { this.db = db; }`.
+    for rel in js_files(proj):
+        c = read(proj, rel)
+        if "private " not in c and "protected " not in c and \
+                "public " not in c and "readonly " not in c:
+            continue
+        def _strip_param_mods(m):
+            head, inner, tail = m.group(1), m.group(2), m.group(3)
+            parts = inner.split(",")
+            out = []
+            for p in parts:
+                q = re.sub(
+                    r"^\s*(?:(?:private|public|protected|readonly)\s+)*"
+                    r"([\w$]+)(?:\s*\?\s*)?(?:\s*:\s*[^,=)]+)?(\s*=.*)?$",
+                    lambda mm: mm.group(1) + (mm.group(2) or ""), p)
+                out.append(q)
+            return head + ",".join(out) + tail
+        fixed = re.sub(
+            r"(\bconstructor\s*\(|\bfunction\s+[\w$]+\s*\(|\b[\w$]+\s*\()([^()]*?)(\))",
+            _strip_param_mods, c)
+        if fixed != c:
+            write(proj, rel, fixed)
+            applied.append(f"{rel}: stripped TS parameter modifiers/annotations")
+
+    # YAML duplicated mapping key — keep the FIRST block, drop the second.
+    # The error carries the dup's exact line ("duplicated mapping key 'get'
+    # (31:5)"); deleting that key's whole sub-block yields a parseable file.
+    # One dup per pass — the next check pass reports the next dup if any.
+    for e in [e for e in errs if e["code"] == "invalid_data_file"
+              and e["file"].endswith((".yaml", ".yml"))]:
+        m_dup = re.search(r"duplicated mapping key '([^']+)' \((\d+):\d+\)",
+                          e.get("msg") or "")
+        if not m_dup:
+            continue
+        rel, key, ln = e["file"], m_dup.group(1), int(m_dup.group(2))
+        lines = read(proj, rel).splitlines(keepends=True)
+        if ln > len(lines):
+            continue
+        indent = len(lines[ln - 1]) - len(lines[ln - 1].lstrip())
+        end = ln
+        while end < len(lines):
+            l = lines[end]
+            if l.strip() and (len(l) - len(l.lstrip())) <= indent:
+                break
+            end += 1
+        del lines[ln - 1:end]
+        write(proj, rel, "".join(lines))
+        applied.append(f"{rel}: dropped duplicated '{key}' block at line {ln}")
+
     # missing_import — `Joi.object()` where Joi was never required. Inject the
     # require after the last leading require/import line (or at top). Also
     # declare the package if absent — the injected specifier would otherwise
@@ -1687,9 +1741,22 @@ def main():
             # names the exact module + missing member. Without this the model
             # anchors to a file it already touched instead of the culprit.
             m_at = None
-            for m_c in re.finditer(r"AT at Object\.<anonymous> \(([^()]+):(\d+):\d+\)", rl_tail):
+            for _at_line in rl_tail.splitlines():
+                if not _at_line.lstrip().startswith("AT"):
+                    continue
+                # Any project path:line(:col) in an AT line — bare headers
+                # (`AT C:\...\services\x.js:5` for SyntaxError) AND frames
+                # (`at fn (C:\...\x.js:5:5)`). First project match wins:
+                # stack order puts the culprit file ahead of the requiring
+                # `at Object.<anonymous>` frame (measured: a services/rooms.js
+                # SyntaxError previously mis-targeted routes/rooms.js).
+                m_c = re.search(
+                    r"([A-Za-z]:[\\/][^\s():]+\.(?:js|cjs|mjs|ts|json)):(\d+)(?::\d+)?",
+                    _at_line)
+                if not m_c or not os.path.isfile(m_c.group(1)):
+                    continue
                 _c = os.path.relpath(m_c.group(1), proj).replace("\\", "/")
-                if not _c.startswith("node_modules"):
+                if not _c.startswith("node_modules") and not _c.startswith(".."):
                     m_at = m_c
                     break
             if m_at:
