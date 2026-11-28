@@ -1670,12 +1670,24 @@ def main():
                  + "\n".join("  " + f for f in js_files(proj)[:24]) + "\n")
         for _synth_round in range(6):
             missing_targets = {}
+            canonical_lane = "Canonical entry" in read(proj, "src/index.js")[:400]
             for e in [e for e in errs if e["code"] == "missing_local_import"]:
                 spec = re.search(r"'([^']+)'", e["msg"]).group(1)
                 base = os.path.dirname(e["file"])
                 cand = os.path.normpath(os.path.join(base, spec)).replace("\\", "/")
                 if not cand.endswith(JS_EXT):
                     cand += ".js"
+                # Canonical lane has NO src/models/ layer — synthesizing one
+                # drifts the artifact to ORM scaffolds (measured: 0784a2fc,
+                # 12 synth attempts all made errors worse). Reword the error
+                # so repair fixes the IMPORTER instead.
+                if canonical_lane and re.match(r"src/models/", cand):
+                    e["code"] = "noncanonical_layer"
+                    e["msg"] += (" — the canonical lane has no src/models/ layer; "
+                                 "services are the entire data layer. Remove this "
+                                 "require and call svc.fn(pool, ...) on a canonical "
+                                 "service instead.")
+                    continue
                 missing_targets.setdefault(cand, []).append((e["file"], spec))
             if not missing_targets:
                 break
