@@ -33,7 +33,7 @@ jobs:
         run: |
           set -u
           if [ -z "${RELAY_TOKEN:-}" ]; then echo "::error::RTK_RELAY_TOKEN secret not set"; exit 1; fi
-          cur=$(curl -sf "$API/api/gaming/rtk/studio" -H "X-Relay-Token: $RELAY_TOKEN" \
+          cur=$(curl -sS "$API/api/gaming/rtk/studio" -H "X-Relay-Token: $RELAY_TOKEN" \
             | python3 -c "import sys,json;print(json.load(sys.stdin).get('meetingId') or '')")
           if [ "$cur" != "$MEETING_ID" ]; then
             echo "stale dispatch — live meeting is ${cur:-none}, job exits"
@@ -45,9 +45,11 @@ jobs:
         run: |
           set -u
           for i in $(seq 1 24); do
-            resp=$(curl -sf -X POST "$API/api/gaming/rtk/restream" \
+            # -sS not -sf: a non-2xx still returns the JSON body (409
+            # local_relay_active, 403 ownership) — -f would hide it.
+            resp=$(curl -sS -X POST "$API/api/gaming/rtk/restream" \
               -H "X-Relay-Token: $RELAY_TOKEN" -H "Content-Type: application/json" \
-              -d "{\"meetingId\":\"$MEETING_ID\"}") || resp='{"error":"api unreachable"}'
+              -d "{\"meetingId\":\"$MEETING_ID\"}" 2>/dev/null) || resp='{"error":"api unreachable"}'
             cmd=$(printf '%s' "$resp" | python3 -c "import sys,json;print(json.load(sys.stdin).get('relay') or '')" 2>/dev/null || true)
             if [ -n "$cmd" ]; then
               echo "livestream up — relaying to Twitch (ffmpeg exit ends this job)"
