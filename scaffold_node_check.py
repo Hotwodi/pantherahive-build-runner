@@ -1141,6 +1141,7 @@ def runtime_load(node, proj, entry):
         open(loader, "w").write(
             "process.env.PORT = process.env.PORT || " + json.dumps(port) + ";\n"
             "process.env.NODE_ENV = process.env.NODE_ENV || 'test';\n"
+            "process.env.PH_LOADCHECK = '1';\n"
             "try { require(process.cwd() + '/' + process.argv[2]); }\n"
             "catch (e) { console.error('LOAD_FAIL', e.message);"
             " (e.stack || '').split('\\n')"

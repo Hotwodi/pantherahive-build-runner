@@ -265,6 +265,21 @@ def harvest_routes(proj, files, contents):
         for ident, spec in re.findall(
                 r"(?:const|let|var)\s+([\w$]+)\s*=\s*require\(['\"](\.[^'\"]+)['\"]\)", src):
             fb[ident] = spec
+        # Destructure bindings — `const { router: roomsRouter } =
+        # require('./routes/rooms.js')` binds roomsRouter -> that spec
+        # (measured: rl-repair rewrote the member-access form into this,
+        # every mount fell back to the entry file and only /health
+        # harvested).
+        for inner, spec in re.findall(
+                r"(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\(['\"](\.[^'\"]+)['\"]\)", src):
+            for part in inner.split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                m_alias = re.match(r"[\w$]+\s*:\s*([\w$]+)\s*$", part)
+                ident = m_alias.group(1) if m_alias else re.sub(r"[^\w$].*$", "", part)
+                if ident:
+                    fb[ident] = spec
         bindings[rel] = fb
         for m in re.finditer(r"\bapp\.use\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*([\w$]+)", src):
             mounts.append((m.group(1), m.group(2), rel))
@@ -508,7 +523,8 @@ def probe_suite(node, proj, entry, tables, routes, secret_env, tests_env):
                       sorted(tables)[0])
             body_create = {c: ("seed-post" if ty == "text" else
                               (1 if ty in ("integer", "numeric") else
-                               ("open" if c == "status" else True)))
+                               ("2025-01-01T00:00:00Z" if ty == "timestamp" else
+                                ("open" if c == "status" else True))))
                            for c, ty in tables[t0].items() if c != "id"}
         s, b = http_probe(port, po_path, method="POST", body=body_create or {"x": 1}, headers=H)
         rec("write_create", "2xx on POST create", s, b,
