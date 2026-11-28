@@ -601,8 +601,10 @@ def check_project(node, npm, proj, phantoms=None):
                         errs.append({"file": rel, "line": src[:m_m.start()].count("\n") + 1,
                                      "code": "missing_export",
                                      "msg": f"accesses '{ident}.{m_m.group(1)}' on canonical '{tgt}' — "
-                                            f"the platform-owned module exports a FIXED set; change "
-                                            f"THIS file to use only existing exports"})
+                                            f"the platform-owned module exports a FIXED CRUD set; either "
+                                            f"call an existing export or implement the query INLINE in "
+                                            f"this route handler via pool (non-CRUD logic belongs in "
+                                            f"routes, not in the canonical service)"})
                     else:
                         errs.append({"file": tgt, "line": src[:m_m.start()].count("\n") + 1,
                                      "code": "missing_export",
@@ -757,8 +759,8 @@ def check_project(node, npm, proj, phantoms=None):
                 continue
             src = strip_comments(contents[rel])
             for m in re.finditer(
-                    r"\brouter\.(?:get|post|put|patch|delete|use|all)\s*\(([^)]*)\)", src):
-                for a in m.group(1).split(",")[1:]:
+                    r"\brouter\.(get|post|put|patch|delete|use|all)\s*\(([^)]*)\)", src):
+                for a in m.group(2).split(",")[1:]:
                     a = a.strip()
                     if re.fullmatch(r"validate", a):
                         errs.append({"file": rel, "line": src[:m.start()].count("\n") + 1,
@@ -767,6 +769,23 @@ def check_project(node, npm, proj, phantoms=None):
                                             "factory: validate(joiSchema). Bare use never calls "
                                             "next() and hangs the request."})
                         break
+            # validate(X) on a write route where X is Joi.array() — a
+            # list/response shape reused as a WRITE body validator rejects
+            # every object body with '"value" must be an array' (measured:
+            # fe6590d8 write_create 400). POST/PUT/PATCH bodies are objects.
+            for m in re.finditer(
+                    r"\brouter\.(post|put|patch)\s*\([^)]*?validate\(([\w$]+)\)", src):
+                sm = re.search(
+                    r"(?:const|let|var)\s+" + re.escape(m.group(2)) +
+                    r"\s*=\s*Joi\.array\s*\(", src)
+                if sm:
+                    errs.append({"file": rel, "line": src[:m.start()].count("\n") + 1,
+                                 "code": "contract_validate_array",
+                                 "msg": f"validate({m.group(2)}) uses a Joi.array() schema as a "
+                                        f"{m.group(1).upper()} body validator — array schemas "
+                                        f"belong to list/response shapes; write bodies are "
+                                        f"Joi.object() with the schema's real column names."})
+                    break
         # Cross-file call arity — routes call svc.<fn>(pool, ...) per contract;
         # the separately-generated service must declare the SAME param count
         # (first param pool). Measured 86b0a7d0: svc.getRoom(pool, id) vs
