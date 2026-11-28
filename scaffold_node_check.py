@@ -712,6 +712,42 @@ def check_project(node, npm, proj, phantoms=None):
                                  "msg": f"require('{spec}') bypasses the canonical data layer — "
                                         f"use {{ pool }} from '../db.js' (pool.query) instead"})
                     break
+        # Canonical contract shapes — routes/services/controllers are plain
+        # functions: no classes, no constructors, no `this`. The model keeps
+        # emitting OOP scaffolds whose separately-generated methods don't
+        # match (measured: controller.getAllRooms vs service.getAll, empty
+        # `constructor(db){}` leaving this.db undefined — 500s at runtime).
+        for rel in sorted(clean_files):
+            if not re.match(r"src/(routes|services|controllers)/[^/]+\.js$", rel):
+                continue
+            src = strip_comments(contents[rel])
+            for m in re.finditer(r"\bclass\s+[\w$]+|\bconstructor\s*\(", src):
+                errs.append({"file": rel, "line": src[:m.start()].count("\n") + 1,
+                             "code": "contract_shape",
+                             "msg": f"'{m.group(0)}' violates the canonical contract — "
+                                    f"routes are plain `router.<method>` registrations exporting "
+                                    f"{{ router }}; services are module.exports = {{ fn: async "
+                                    f"(pool, ...) => ... }}. No classes/constructors/this."})
+                break
+        # `validate` is a FACTORY (canonical validate(schema) -> middleware) —
+        # passing it bare as route middleware returns a function and never
+        # calls next() → the request hangs silently (measured: 85e20fcf POST
+        # probes all timed out at `router.post('/', authenticate, validate, h)`).
+        for rel in sorted(clean_files):
+            if not re.match(r"src/routes/[^/]+\.js$", rel):
+                continue
+            src = strip_comments(contents[rel])
+            for m in re.finditer(
+                    r"\brouter\.(?:get|post|put|patch|delete|use|all)\s*\(([^)]*)\)", src):
+                for a in m.group(1).split(",")[1:]:
+                    a = a.strip()
+                    if re.fullmatch(r"validate", a):
+                        errs.append({"file": rel, "line": src[:m.start()].count("\n") + 1,
+                                     "code": "contract_validate_factory",
+                                     "msg": "'validate' passed bare as route middleware — it is a "
+                                            "factory: validate(joiSchema). Bare use never calls "
+                                            "next() and hangs the request."})
+                        break
 
     # Bare-global package use — `Joi.object(...)` where Joi was never required
     # in THIS file. The M5.4r3 artifact crashed on this (joi declared in

@@ -480,7 +480,14 @@ def probe_suite(node, proj, entry, tables, routes, secret_env, tests_env):
         prim_get = (protected and (gets_p or protected)) or gets or routes or \
             [{"path": "/", "file": entry, "needs_auth": False, "method": "GET"}]
         pg_path = (gets_p or gets or [{"path": "/"}])[0]["path"].split(":")[0].rstrip("/") or "/"
-        pa_path = (protected or gets or [{"path": pg_path}])[0]["path"]
+        # no_auth probe target — prefer a protected GET without path params
+        # (probing a POST param route as GET 404s instead of hitting the
+        # auth middleware; measured: /reservations/:roomId -> 404 not 401).
+        pa_route = ([r for r in protected if r["method"] == "GET" and ":" not in r["path"]]
+                    or [r for r in protected if ":" not in r["path"]]
+                    or protected or gets or [{"path": pg_path, "method": "GET"}])[0]
+        pa_path = pa_route["path"]
+        pa_method = pa_route.get("method", "GET")
         po_path = (posts or [{"path": pg_path, "method": "POST", "file": entry}])[0]["path"]
 
         def alive_now():
@@ -493,13 +500,13 @@ def probe_suite(node, proj, entry, tables, routes, secret_env, tests_env):
                     return r.get("handler_file") or r.get("file")
             return None
 
-        s, b = http_probe(port, pa_path)
+        s, b = http_probe(port, pa_path, method=pa_method)
         rec("no_auth", "401|403 on protected route (no creds)", s, b,
             alive_now() and s in (401, 403), file_for(pa_path))
-        s, b = http_probe(port, pa_path, headers={"authorization": "Bearer not.a.realtoken"})
+        s, b = http_probe(port, pa_path, method=pa_method, headers={"authorization": "Bearer not.a.realtoken"})
         rec("malformed_auth", "401|403 on garbage token (not 500/crash)", s, b,
             alive_now() and s in (401, 403), file_for(pa_path))
-        s, b = http_probe(port, pa_path, headers={"authorization": "Bearer"})
+        s, b = http_probe(port, pa_path, method=pa_method, headers={"authorization": "Bearer"})
         rec("malformed_auth2", "401|403 on empty bearer (not 500/crash)", s, b,
             alive_now() and s in (401, 403), file_for(pa_path))
         s, b = http_probe(port, pg_path, headers=H)
