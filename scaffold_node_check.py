@@ -748,6 +748,74 @@ def check_project(node, npm, proj, phantoms=None):
                                             "factory: validate(joiSchema). Bare use never calls "
                                             "next() and hangs the request."})
                         break
+        # Cross-file call arity — routes call svc.<fn>(pool, ...) per contract;
+        # the separately-generated service must declare the SAME param count
+        # (first param pool). Measured 86b0a7d0: svc.getRoom(pool, id) vs
+        # getRoom(id) → the Pool object lands as $1 → pg-mem
+        # "Converting circular structure to JSON" → 500 on every read.
+        svc_defs = {}  # rel -> {name: paramcount}
+        for rel in sorted(clean_files):
+            if not re.match(r"src/services/[^/]+\.js$", rel):
+                continue
+            ssrc = strip_comments(contents[rel])
+            defs = {}
+            for m in re.finditer(
+                    r"(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?\(([^)]*)\)\s*=>", ssrc):
+                defs[m.group(1)] = m.group(2)
+            for m in re.finditer(
+                    r"(?:async\s+)?function\s+([\w$]+)\s*\(([^)]*)\)", ssrc):
+                defs[m.group(1)] = m.group(2)
+            for m in re.finditer(
+                    r"([\w$]+)\s*:\s*(?:async\s*)?\(([^)]*)\)\s*=>", ssrc):
+                defs.setdefault(m.group(1), m.group(2))
+            en = export_names(ssrc) or set()
+            svc_defs[rel] = {n: (0 if not defs[n].strip() else len(defs[n].split(",")))
+                             for n in en if n in defs}
+        for rel in sorted(clean_files):
+            if not re.match(r"src/routes/[^/]+\.js$", rel):
+                continue
+            src = strip_comments(contents[rel])
+            calls = []  # (line, fn, argcount, svc_rel)
+            for m in re.finditer(
+                    r"(?:const|let|var)\s+([\w$]+)\s*=\s*"
+                    r"require\(['\"](\.{1,2}/[^'\"]*services/[^'\"]+)['\"]\)", src):
+                bpath = os.path.normpath(
+                    os.path.join(os.path.dirname(rel), m.group(2))).replace("\\", "/")
+                if not re.search(r"\.\w+$", bpath):
+                    bpath += ".js"
+                ident, tgt = m.group(1), bpath
+                for c in re.finditer(
+                        r"\b" + re.escape(ident) + r"\.([\w$]+)\s*\(([^)]*)\)", src):
+                    calls.append((c.start(), c.group(1), c.group(2), tgt))
+            for m in re.finditer(
+                    r"(?:const|let|var)\s*\{([^}]+)\}\s*=\s*"
+                    r"require\(['\"](\.{1,2}/[^'\"]*services/[^'\"]+)['\"]\)", src):
+                bpath = os.path.normpath(
+                    os.path.join(os.path.dirname(rel), m.group(2))).replace("\\", "/")
+                if not re.search(r"\.\w+$", bpath):
+                    bpath += ".js"
+                for nm in m.group(1).split(","):
+                    nm = nm.strip().split(":")[-1].strip()
+                    if not re.fullmatch(r"[\w$]+", nm):
+                        continue
+                    for c in re.finditer(
+                            r"\b" + re.escape(nm) + r"\s*\(([^)]*)\)", src):
+                        calls.append((c.start(), nm, c.group(1), bpath))
+            for pos, fn, args, tgt in calls:
+                want = svc_defs.get(tgt, {}).get(fn)
+                if want is None:
+                    continue
+                got = 0 if not args.strip() else len(args.split(","))
+                if got != want:
+                    errs.append({"file": tgt,
+                                 "line": src[:pos].count("\n") + 1,
+                                 "code": "contract_arity",
+                                 "msg": f"{rel} calls svc.{fn} with {got} arg(s) "
+                                        f"({args.strip()[:60]}) but the service declares "
+                                        f"{want} param(s) — canonical contract is "
+                                        f"svc.{fn}(pool, ...): first param is pool, so the "
+                                        f"Pool lands as a $N query param (circular-JSON "
+                                        f"TypeError) or a param is left undefined."})
 
     # Bare-global package use — `Joi.object(...)` where Joi was never required
     # in THIS file. The M5.4r3 artifact crashed on this (joi declared in
