@@ -454,11 +454,20 @@ def check_project(node, npm, proj, phantoms=None):
             errs.append({"file": "package.json", "line": 1, "code": "invalid_manifest_name",
                          "msg": f"package.json name '{nm}' is missing or not a valid npm package name"})
 
+    canonical_lane = "Canonical entry — generated deterministically" in contents.get("src/index.js", "")
     for rel in files:
         content = contents[rel]
         chk = node_check_file(node, proj, rel, content, pkg_type)
         if chk:
             errs.append({"file": rel, "line": chk[0], "code": chk[2], "msg": chk[1][:220]})
+        elif (canonical_lane and rel.endswith(".js") and pkg_type != "module"
+              and has_esm_syntax(content)):
+            # node --check passes ESM under Node >=22 auto-detect — but the
+            # canonical lane is CommonJS-only (the pg shim can only intercept
+            # require()). Flag it before runtime-load discovers it.
+            errs.append({"file": rel, "line": 1, "code": "esm_in_cjs",
+                         "msg": "file uses top-level ESM (import/export) — the canonical lane is "
+                                "CommonJS; rewrite with require()/module.exports"})
 
     # Import graph — only over files whose own syntax parses (a broken file's
     # imports are unreliable; its syntax error already covers repair).
@@ -593,10 +602,11 @@ def check_project(node, npm, proj, phantoms=None):
         src = strip_comments(contents[rel])
         binds = {}
         for m_b in re.finditer(
-                r"(?:const|let|var)\s+([\w$]+)\s*=\s*require\(['\"](\.[^'\"]+)['\"]\)", src):
+                r"(?:const|let|var)\s+([\w$]+)\s*=\s*require\(['\"](\.[^'\"]+)['\"]\)"
+                r"(\s*\.\s*([\w$]+))?", src):
             tgt = resolve_local(proj, rel, m_b.group(2))
             if tgt:
-                binds[m_b.group(1)] = tgt
+                binds[m_b.group(1)] = (tgt, m_b.group(4))
         # Bare module args in middleware position: app.use(mod) and route
         # methods .get/.post/.put/.delete/.patch('path', MW, handler). Only
         # idents NOT followed by '.' count (svc.handler is a member, not the
@@ -606,8 +616,18 @@ def check_project(node, npm, proj, phantoms=None):
             args = m_u.group(1)
             for m_a in re.finditer(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?=[,\)]|$)", args):
                 ident = m_a.group(1)
-                tgt = binds.get(ident)
+                bound = binds.get(ident)
+                if not bound:
+                    continue
+                tgt, member = bound
                 if not tgt or tgt not in contents:
+                    continue
+                if member:
+                    # `X = require('mod').member` — the MEMBER is mounted, not
+                    # the module: judging the file's export shape is wrong
+                    # (canonical `require('./routes/x.js').router` mounts a
+                    # real express.Router). Member existence is the
+                    # missing_export check's job.
                     continue
                 tsrc = strip_comments(contents[tgt])
                 en_t = export_names(tsrc)
@@ -630,6 +650,50 @@ def check_project(node, npm, proj, phantoms=None):
                              "msg": f"'{rel}' passes this module as middleware "
                                     f"('{m_u.group(0)[:60]}') — it must export a middleware "
                                     f"function or Router, not an object/class"})
+
+    # Canonical node-api lane — infra is platform-written (src/index.js
+    # carries the marker); model files must satisfy the fixed contracts.
+    is_canonical = "Canonical entry — generated deterministically" in contents.get("src/index.js", "")
+    if is_canonical:
+        # .router mount contract — the entry binds require('./routes/x').router;
+        # the target MUST export { router } (mounted as undefined otherwise).
+        for rel in sorted(clean_files):
+            src = strip_comments(contents[rel])
+            for m in re.finditer(
+                    r"require\(\s*['\"](\.[^'\"]+)['\"]\s*\)\s*\.\s*router\b", src):
+                tgt = resolve_local(proj, rel, m.group(1))
+                if not tgt or tgt not in contents:
+                    continue
+                en = export_names(strip_comments(contents[tgt]))
+                # require(x).router only resolves when the export surface
+                # literally contains a 'router' key — a bare Router export,
+                # factory call, or opaque expression all mount undefined.
+                if not (en and "router" in en):
+                    errs.append({"file": tgt, "line": src[:m.start()].count("\n") + 1,
+                                 "code": "bad_route_export",
+                                 "msg": f"'{rel}' mounts require('{m.group(1)}').router — this file "
+                                        f"must export {{ router }} (module.exports = {{ router }})"})
+        # ORM/driver bypass — business files never open their own DB client;
+        # all SQL goes through the shared pool from src/db.js. Measured:
+        # Sequelize with zero requires, a hallucinated 'PauliDB' driver.
+        ORM_ROOTS = {"sequelize", "knex", "objection", "typeorm", "prisma",
+                     "mysql", "mysql2", "sqlite3", "better-sqlite3", "tedious",
+                     "mssql", "oracledb", "pg-promise", "slonik",
+                     "cassandra-driver", "mongoose", "pg-pool"}
+        for rel in sorted(clean_files):
+            if rel == "src/db.js":
+                continue
+            src = strip_comments(contents[rel])
+            for m in re.finditer(r"\brequire\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", src):
+                spec = m.group(1)
+                root = ("/".join(spec.split("/")[:2]) if spec.startswith("@")
+                        else spec.split("/")[0])
+                if spec in ("pg", "pg/lib/pool", "pg/lib/client") or root in ORM_ROOTS:
+                    errs.append({"file": rel, "line": src[:m.start()].count("\n") + 1,
+                                 "code": "orm_bypass",
+                                 "msg": f"require('{spec}') bypasses the canonical data layer — "
+                                        f"use {{ pool }} from '../db.js' (pool.query) instead"})
+                    break
 
     # Bare-global package use — `Joi.object(...)` where Joi was never required
     # in THIS file. The M5.4r3 artifact crashed on this (joi declared in
