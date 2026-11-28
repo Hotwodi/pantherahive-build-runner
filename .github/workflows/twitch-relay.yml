@@ -1,0 +1,68 @@
+name: twitch-relay
+
+# Fired by the PantheraHive worker via repository_dispatch when the creator's
+# studio meeting goes live (record-break windows too — each window is its own
+# meeting → its own job). The job pulls the ready-made ffmpeg command from the
+# API and relays HLS → RTMP until the stream dies, then exits.
+#
+# One-time setup:
+#   1. POST /api/gaming/rtk/relay-token  → mint a token
+#   2. Repo Settings → Secrets → Actions → RTK_RELAY_TOKEN = <token>
+#   3. POST /api/gaming/rtk/relay-config {repo:"owner/name", pat:"<PAT with actions scope>"}
+
+on:
+  repository_dispatch:
+    types: [rtk-relay]
+
+# Serialize relay jobs: two simultaneous pushes to one Twitch ingest key flap
+# the stream. Stale queued jobs self-skip in seconds via the live-check below.
+concurrency:
+  group: rtk-relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360           # GHA hard cap is 6h; bounded windows mean ~6min jobs anyway
+    env:
+      API: https://pantherahive.com
+      MEETING_ID: ${{ github.event.client_payload.meetingId }}
+      RELAY_TOKEN: ${{ secrets.RTK_RELAY_TOKEN }}
+    steps:
+      - name: skip stale dispatches
+        run: |
+          set -u
+          if [ -z "${RELAY_TOKEN:-}" ]; then echo "::error::RTK_RELAY_TOKEN secret not set"; exit 1; fi
+          cur=$(curl -sf "$API/api/gaming/rtk/studio" -H "X-Relay-Token: $RELAY_TOKEN" \
+            | python3 -c "import sys,json;print(json.load(sys.stdin).get('meetingId') or '')")
+          if [ "$cur" != "$MEETING_ID" ]; then
+            echo "stale dispatch — live meeting is ${cur:-none}, job exits"
+            exit 0
+          fi
+          echo "meeting $MEETING_ID confirmed live"
+
+      - name: wait for livestream, run ffmpeg relay
+        run: |
+          set -u
+          for i in $(seq 1 24); do
+            resp=$(curl -sf -X POST "$API/api/gaming/rtk/restream" \
+              -H "X-Relay-Token: $RELAY_TOKEN" -H "Content-Type: application/json" \
+              -d "{\"meetingId\":\"$MEETING_ID\"}") || resp='{"error":"api unreachable"}'
+            cmd=$(printf '%s' "$resp" | python3 -c "import sys,json;print(json.load(sys.stdin).get('relay') or '')" 2>/dev/null || true)
+            if [ -n "$cmd" ]; then
+              echo "livestream up — relaying to Twitch (ffmpeg exit ends this job)"
+              # rtmp URL holds the stream key — redact it from logs.
+              eval "$cmd" 2>&1 | sed -u 's|rtmps\?://[^"'"'"' ]*|rtmp://***|g'
+              exit "${PIPESTATUS[0]}"
+            fi
+            err=$(printf '%s' "$resp" | python3 -c "import sys,json;print(json.load(sys.stdin).get('error') or '')" 2>/dev/null || true)
+            if [ -n "$err" ]; then
+              # Desktop app is primary — a fresh local claim means stand down clean.
+              if [ "$err" = "local_relay_active" ]; then echo "local app already relaying — runner stands down"; exit 0; fi
+              echo "::error::restream rejected: $err"; exit 1
+            fi
+            echo "livestream still starting (poll $i/24)…"
+            sleep 8
+          done
+          echo "::error::livestream never came up after ~3min"
+          exit 1
