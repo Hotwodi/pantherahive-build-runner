@@ -999,6 +999,49 @@ def mechanical_fixes(proj, errs, ctx):
             write(proj, rel, fixed)
             applied.append(f"{rel}: stripped TS parameter modifiers/annotations")
 
+    # TS `x as T` casts — only in files already flagged syntax_error, and
+    # only when `as` sits outside a quoted string on its line (quote-parity
+    # guard keeps lowercase `as` aliases inside SQL literals intact).
+    for e in [e for e in errs if e["code"] == "syntax_error" and e["file"].endswith(".js")]:
+        rel = e["file"]
+        c = read(proj, rel)
+        def _as_rep(m, line):
+            pre = line[:m.start()]
+            if (pre.count("'") % 2) or (pre.count('"') % 2) or (pre.count("`") % 2):
+                return m.group(0)
+            return m.group(1)
+        out = []
+        for line in c.split("\n"):
+            line = re.sub(
+                r"([\w$\)\]]+)\s+as\s+(const|any|unknown|never|string|number|boolean|object|[A-Z][\w.<>\[\]]*)\b",
+                lambda m: _as_rep(m, line), line)
+            # let/const/var x: Type — declaration annotations
+            line = re.sub(
+                r"\b(let|const|var)\s+([\w$]+)\s*:\s*(const|any|unknown|never|string|number|boolean|object|[A-Z][\w.<>\[\]]*)\b",
+                lambda m: m.group(0) if any(
+                    line[:m.start()].count(q) % 2 for q in ("'", '"', '`'))
+                else f"{m.group(1)} {m.group(2)}", line)
+            out.append(line)
+        fixed = "\n".join(out)
+        if fixed != c:
+            write(proj, rel, fixed)
+            applied.append(f"{rel}: stripped TS 'as' casts")
+
+    # ESM import-alias syntax leaked into CJS destructuring — `const { a as b }
+    # = require('x')` is a SyntaxError; the CJS form is `{ a: b }`. Only the
+    # braces of a require-bound destructure are rewritten, never strings.
+    for rel in js_files(proj):
+        c = read(proj, rel)
+        def _destr_alias(m):
+            inner = re.sub(r"\b([\w$]+)\s+as\s+([\w$]+)\b", r"\1: \2", m.group(2))
+            return m.group(1) + inner + m.group(3)
+        fixed = re.sub(
+            r"((?:const|let|var)\s*\{)([^}]*)(\}\s*=\s*require\()",
+            _destr_alias, c)
+        if fixed != c:
+            write(proj, rel, fixed)
+            applied.append(f"{rel}: CJS destructure 'as' -> ':'")
+
     # YAML duplicated mapping key — keep the FIRST block, drop the second.
     # The error carries the dup's exact line ("duplicated mapping key 'get'
     # (31:5)"); deleting that key's whole sub-block yields a parseable file.
