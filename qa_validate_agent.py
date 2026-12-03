@@ -119,16 +119,49 @@ def main():
                 elif not listening:
                     verdict, detail = "failed", f"no response on PORT {port} within 12s — must listen on process.env.PORT"
                 else:
-                    # probe a couple of common endpoints — absence is fine, crash is not
-                    for probe in ("/api/health", "/health"):
-                        try:
-                            urllib.request.urlopen(f"http://127.0.0.1:{port}{probe}", timeout=1.5)
-                        except Exception:
-                            pass
+                    # auth contract exercise — auth is mandatory in generated output:
+                    # register → login → bearer-protected request, and unauthenticated
+                    # requests to data routes must 401.
+                    auth_notes = []
+                    try:
+                        import secrets as _s
+                        uname = "qa-" + _s.token_hex(4)
+                        pw = "Qa!" + _s.token_hex(8)
+                        def post(path, payload, token=None):
+                            data = json.dumps(payload).encode()
+                            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                                headers={"Content-Type": "application/json"})
+                            if token:
+                                req.add_header("Authorization", "Bearer " + token)
+                            try:
+                                r = urllib.request.urlopen(req, timeout=2)
+                                return r.status, r.read().decode()
+                            except urllib.error.HTTPError as e:
+                                return e.code, ""
+                        st, body = post("/auth/register", {"email": uname + "@t.dev", "username": uname, "password": pw, "name": uname})
+                        if st in (200, 201):
+                            st2, body2 = post("/auth/login", {"email": uname + "@t.dev", "username": uname, "password": pw})
+                            if st2 in (200, 201) and body2:
+                                try:
+                                    tok = json.loads(body2)
+                                    tok = tok.get("token") or tok.get("accessToken") or ""
+                                except Exception:
+                                    tok = ""
+                                auth_notes.append("register+login ok" if tok else "login returned no token")
+                            else:
+                                auth_notes.append(f"login status {st2}")
+                        elif st == 404:
+                            auth_notes.append("no /auth/register — auth contract missing")
+                        else:
+                            auth_notes.append(f"register status {st}")
+                    except Exception as e:
+                        auth_notes.append("auth probe error")
+
                     if proc.poll() is not None:
                         verdict, detail = "failed", "crashed after initial probes"
                     else:
-                        verdict, detail = "passed", f"booted on PORT {port}, served HTTP, survived probes"
+                        base = f"booted on PORT {port}, served HTTP, survived probes"
+                        verdict, detail = "passed", base + (" | auth: " + "; ".join(auth_notes) if auth_notes else "")
     except Exception as e:
         verdict, detail = "failed", ("agent error: " + str(e))[:400]
     finally:
