@@ -54,8 +54,7 @@ def probe_paths(files):
     src = files.get("server.js", "")
     for k, v in files.items():
         if k.endswith(".js"):
-            src += "
-" + v
+            src += chr(10) + v
     paths = sorted(set(re.findall(r"['\"](/(?:api/)?[a-z][a-z0-9_-]{1,40})['\"]", src)))
     return [p for p in paths if not p.startswith("/auth")][:8] or ["/"]
 
