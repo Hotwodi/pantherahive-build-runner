@@ -1,0 +1,41 @@
+# Quick-API server-side validation runner — boots generated deliverables and
+# probes them, producing the authoritative verdict that arbitrates refund
+# claims and powers the customer-facing "server-verified" trust badge.
+#
+# Triggered by workflow_dispatch from the Worker when a generation lands
+# (GITHUB_DISPATCH_TOKEN). The daily cron is only the missed-dispatch sweep.
+#
+# Auth: x-internal-key service credential (secret PANTHERAHIVE_INTERNAL_KEY =
+# the worker's INTERNAL_RUN_KEY). No user passwords in CI.
+
+name: quick-api-validate
+
+on:
+  schedule:
+    - cron: "41 5 * * *"   # daily backup sweep — staggered away from scaffold agent
+  workflow_dispatch:
+
+concurrency:
+  group: quick-api-validate
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Drain validation queue (up to 5 claims per run)
+        env:
+          PANTHERAHIVE_INTERNAL_KEY: ${{ secrets.PANTHERAHIVE_INTERNAL_KEY }}
+        run: |
+          python qa_validate_agent.py || exit 1
+          python qa_validate_agent.py || true
+          python qa_validate_agent.py || true
+          python qa_validate_agent.py || true
+          python qa_validate_agent.py || true
