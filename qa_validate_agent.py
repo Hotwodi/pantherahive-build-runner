@@ -48,6 +48,54 @@ def free_port():
     return p
 
 
+def probe_paths(files):
+    """discover GET-ish routes from the converted server source"""
+    import re
+    src = files.get("server.js", "")
+    for k, v in files.items():
+        if k.endswith(".js"):
+            src += "
+" + v
+    paths = sorted(set(re.findall(r"['\"](/(?:api/)?[a-z][a-z0-9_-]{1,40})['\"]", src)))
+    return [p for p in paths if not p.startswith("/auth")][:8] or ["/"]
+
+
+def boot(node_files, tmp, port, env_extra=None):
+    """write files, boot server.js-ish entry, return proc or None"""
+    for path, content in node_files.items():
+        dest = os.path.join(tmp, path.replace("/", os.sep))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(content)
+    entry = next((p for p in node_files if p.endswith("server.js")), None) or             next((p for p in node_files if p.endswith("index.js")), None)
+    if not entry:
+        return None
+    env = dict(os.environ)
+    env["PORT"] = str(port)
+    if env_extra:
+        env.update(env_extra)
+    try:
+        return subprocess.Popen(["node", os.path.join(tmp, entry.replace("/", os.sep))],
+                                cwd=tmp, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except Exception:
+        return None
+
+
+def wait_up(proc, port, seconds=8):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1)
+            return True
+        except urllib.error.HTTPError:
+            return True
+        except Exception:
+            time.sleep(0.4)
+    return False
+
+
 def main():
     status, claim = call("/api/internal/qa-validate-claim", {})
     if status == 404:
@@ -59,6 +107,7 @@ def main():
 
     gen_id = claim["generationId"]
     files = claim.get("files") or {}
+    source = claim.get("source") or {}
     print(f"claimed {gen_id} — {len(files)} files")
     verdict, detail = "failed", ""
 
@@ -162,6 +211,42 @@ def main():
                     else:
                         base = f"booted on PORT {port}, served HTTP, survived probes"
                         verdict, detail = "passed", base + (" | auth: " + "; ".join(auth_notes) if auth_notes else "")
+
+                    # behavior parity — boot the original source side-by-side, replay the
+                    # same probes at both, compare status classes. honest when unverifiable.
+                    if verdict == "passed" and source:
+                        try:
+                            src_entry = next((pth for pth in source if pth.endswith("server.js") or pth.endswith("index.js")), None)
+                            if not src_entry:
+                                detail += " | parity: no runnable entry in source — unverifiable"
+                            else:
+                                src_tmp = tempfile.mkdtemp(prefix="qa-src-")
+                                src_port = free_port()
+                                src_proc = boot(source, src_tmp, src_port)
+                                if not src_proc or not wait_up(src_proc, src_port, 8):
+                                    detail += " | parity: source not bootable standalone (likely needs deps) — unverifiable"
+                                else:
+                                    matched, total_p = 0, 0
+                                    for pp in probe_paths(files):
+                                        total_p += 1
+                                        def status_class(port_n, path):
+                                            try:
+                                                r = urllib.request.urlopen(f"http://127.0.0.1:{port_n}{path}", timeout=2)
+                                                return r.status // 100
+                                            except urllib.error.HTTPError as e:
+                                                return e.code // 100
+                                            except Exception:
+                                                return 0
+                                        if status_class(port, pp) == status_class(src_port, pp):
+                                            matched += 1
+                                    detail += f" | parity: {matched}/{total_p} probes status-match original"
+                                try:
+                                    if src_proc and src_proc.poll() is None:
+                                        src_proc.kill()
+                                except Exception:
+                                    pass
+                        except Exception:
+                            detail += " | parity: harness error — unverifiable"
     except Exception as e:
         verdict, detail = "failed", ("agent error: " + str(e))[:400]
     finally:
