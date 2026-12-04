@@ -265,7 +265,23 @@ def main():
                                                 return 0
                                         if status_class(port, pp) == status_class(src_port, pp):
                                             matched += 1
-                                    detail += f" | parity: {matched}/{total_p} probes status-match original"
+                                    # semantic depth: same-shape body comparison beyond status class —
+                                    # JSON responses must share top-level key structure to count as
+                                    # semantically equivalent (arrays compare element keys).
+                                    def shape(port_n, path):
+                                        try:
+                                            r = urllib.request.urlopen(f"http://127.0.0.1:{port_n}{path}", timeout=2)
+                                            b = json.loads(r.read() or b"null")
+                                            if isinstance(b, dict):
+                                                return ("obj", sorted(b.keys()))
+                                            if isinstance(b, list) and b and isinstance(b[0], dict):
+                                                return ("arr", sorted(b[0].keys()))
+                                            return (type(b).__name__, None)
+                                        except Exception:
+                                            return ("err", None)
+                                    semantic = sum(1 for pp in probe_paths(files)
+                                                   if shape(port, pp) == shape(src_port, pp))
+                                    detail += f" | parity: {matched}/{total_p} probes status-match original, {semantic}/{total_p} shape-match"
                                 try:
                                     if src_proc and src_proc.poll() is None:
                                         src_proc.kill()
