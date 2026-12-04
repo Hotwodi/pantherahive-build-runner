@@ -211,6 +211,33 @@ def main():
                         base = f"booted on PORT {port}, served HTTP, survived probes"
                         verdict, detail = "passed", base + (" | auth: " + "; ".join(auth_notes) if auth_notes else "")
 
+                    # contract coherence — system lane: client calls must match contract
+                    # routes, and root must serve the web client.
+                    if verdict == "passed" and isinstance(source, dict) and "contract" in source:
+                        try:
+                            routes = {(r.get("method", "GET").upper(), r.get("path", "")) for r in source["contract"].get("routes", [])}
+                            idx = files.get("public/index.html", "")
+                            called = set()
+                            for fm in re.finditer(r"fetch\(\s*['\"`]([^'\"`]+)['\"`]", idx):
+                                called.add(fm.group(1).split("?")[0])
+                            missing = sorted(c for c in called if c.startswith("/") and not any(pp == c for _, pp in routes))
+                            if called:
+                                if missing:
+                                    verdict = "failed"
+                                    detail += f" | coherence: FAIL — client calls {len(missing)} non-contract route(s): {missing[:3]}"
+                                else:
+                                    detail += f" | coherence: {len(called)}/{len(called)} client calls in contract"
+                            try:
+                                rr = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=3)
+                                if "<html" in rr.read().decode(errors="replace").lower():
+                                    detail += " | client-served: / returns the web UI"
+                                else:
+                                    detail += " | coherence: / does not serve the client"
+                            except Exception:
+                                detail += " | coherence: / unreachable"
+                        except Exception as ce:
+                            detail += f" | coherence check error: {str(ce)[:60]}"
+
                     # behavior parity — boot the original source side-by-side, replay the
                     # same probes at both, compare status classes. honest when unverifiable.
                     if verdict == "passed" and source:
