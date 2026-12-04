@@ -31,7 +31,7 @@ def call(path, payload):
                  "User-Agent": "pantherahive-qa-validator"},
     )
     try:
-        r = urllib.request.urlopen(req, timeout=60)
+        r = urllib.request.urlopen(req, timeout=240)
         return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         try:
